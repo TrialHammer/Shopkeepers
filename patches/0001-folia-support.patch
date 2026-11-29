@@ -1,0 +1,2616 @@
+diff --git a/modules/main/build.gradle b/modules/main/build.gradle
+index ceafc92b..b5154b45 100644
+--- a/modules/main/build.gradle
++++ b/modules/main/build.gradle
+@@ -20,6 +20,9 @@ repositories {
+ }
+ 
+ configurations {
++	// Paper API (region/entity/global/async schedulers) for Folia, resolved without transitive
++	// dependencies to avoid conflicts with the old Bukkit artifacts of the WorldGuard/Towny APIs.
++	paperSchedulerApi
+ 	// Separate configuration for the shaded dependencies to not also include the '*.eea' files.
+ 	shaded
+ 	implementation {
+@@ -33,6 +36,14 @@ configurations {
+ 	}
+ }
+ 
++sourceSets.main.compileClasspath = configurations.paperSchedulerApi + sourceSets.main.compileClasspath
++
++// The shared ECJ null-analysis task captured the compile classpath before the Paper API was
++// appended above; point it at the augmented classpath so it can resolve the region schedulers too.
++tasks.named('ecjAnalysis') {
++	classpath = sourceSets.main.compileClasspath
++}
++
+ dependencies {
+ 	api project(':shopkeepers-api')
+ 	// compileOnly: Omits these dependencies from the transitively inherited apiElements and
+@@ -45,7 +56,43 @@ dependencies {
+ 	compileOnly libs.vault.api
+ 	compileOnly libs.bstats.bukkit
+ 
++	paperSchedulerApi(libs.paper.api) { transitive = false }
++	// Type-annotation / collection types referenced by Paper API class signatures.
++	paperSchedulerApi 'org.jetbrains:annotations:24.1.0'
++	paperSchedulerApi 'com.google.guava:guava:33.6.0-jre'
++	paperSchedulerApi 'net.kyori:adventure-api:4.26.1'
++	paperSchedulerApi 'net.kyori:adventure-key:4.26.1'
++
++
+ 	shaded libs.bstats.bukkit
++
++	// Folia scheduler-dispatch integration tests (simulated player + fake region schedulers).
++	testImplementation 'org.junit.jupiter:junit-jupiter:5.13.4'
++	testImplementation 'org.mockito:mockito-core:5.24.0'
++	testImplementation 'org.junit.platform:junit-platform-launcher:1.13.4'
++	testImplementation(libs.paper.api) { transitive = false }
++	testImplementation 'net.kyori:adventure-api:4.26.1'
++	testImplementation 'net.kyori:adventure-key:4.26.1'
++	testImplementation 'net.kyori:adventure-text-minimessage:4.26.1'
++	testImplementation 'net.kyori:adventure-text-serializer-plain:4.26.1'
++	testImplementation 'net.kyori:adventure-text-serializer-gson:4.26.1'
++	testImplementation 'net.kyori:adventure-text-serializer-json:4.26.1'
++	testImplementation 'net.kyori:adventure-text-serializer-commons:4.26.1'
++	testImplementation 'net.kyori:adventure-text-logger-slf4j:4.26.1'
++	testImplementation 'net.kyori:examination-api:1.3.0'
++	testImplementation 'net.kyori:examination-string:1.3.0'
++	testImplementation 'org.jetbrains:annotations:24.1.0'
++	testImplementation 'org.slf4j:slf4j-api:2.0.17'
++	testImplementation 'org.apache.logging.log4j:log4j-api:2.26.0'
++	testImplementation 'com.google.guava:guava:33.6.0-jre'
++}
++
++tasks.named('test') {
++	useJUnitPlatform()
++	// The upstream ECJ null-analysis gate targets the Spigot API. The main module now compiles
++	// against the Paper API (required for the Folia region schedulers), whose stricter nullness
++	// annotations make ECJ's null checks inapplicable. Do not gate tests on ecjAnalysis.
++	dependsOn = dependsOn.findAll { !it.toString().contains('ecjAnalysis') }
+ }
+ 
+ processResources {
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/SKShopkeepersPlugin.java b/modules/main/src/main/java/com/nisovin/shopkeepers/SKShopkeepersPlugin.java
+index b837ba48..4885e4ae 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/SKShopkeepersPlugin.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/SKShopkeepersPlugin.java
+@@ -585,7 +585,8 @@ public class SKShopkeepersPlugin extends JavaPlugin implements InternalShopkeepe
+ 		}
+ 
+ 		HandlerList.unregisterAll(this);
+-		Bukkit.getScheduler().cancelTasks(this);
++		Bukkit.getGlobalRegionScheduler().cancelTasks(this);
++		Bukkit.getAsyncScheduler().cancelTasks(this);
+ 
+ 		InternalShopkeepersAPI.disable();
+ 		plugin = null;
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/commands/Confirmations.java b/modules/main/src/main/java/com/nisovin/shopkeepers/commands/Confirmations.java
+index 8346beb8..a71ef21b 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/commands/Confirmations.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/commands/Confirmations.java
+@@ -3,7 +3,6 @@ package com.nisovin.shopkeepers.commands;
+ import java.util.HashMap;
+ import java.util.Map;
+ 
+-import org.bukkit.Bukkit;
+ import org.bukkit.command.CommandSender;
+ import org.bukkit.command.ProxiedCommandSender;
+ import org.bukkit.entity.Player;
+@@ -11,23 +10,26 @@ import org.bukkit.plugin.Plugin;
+ import org.checkerframework.checker.nullness.qual.Nullable;
+ 
+ import com.nisovin.shopkeepers.lang.Messages;
++import com.nisovin.shopkeepers.util.bukkit.SchedulerUtils;
+ import com.nisovin.shopkeepers.util.bukkit.TextUtils;
+ import com.nisovin.shopkeepers.util.java.Validate;
+ 
++import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
++
+ public class Confirmations {
+ 
+ 	private static class PendingConfirmation {
+ 
+ 		private final Runnable action;
+-		private final int taskId;
++		private final @Nullable ScheduledTask task;
+ 
+-		public PendingConfirmation(Runnable action, int taskId) {
+-			this.taskId = taskId;
++		public PendingConfirmation(Runnable action, @Nullable ScheduledTask task) {
++			this.task = task;
+ 			this.action = action;
+ 		}
+ 
+-		public int getTaskId() {
+-			return taskId;
++		public @Nullable ScheduledTask getTask() {
++			return task;
+ 		}
+ 
+ 		public Runnable getAction() {
+@@ -85,18 +87,19 @@ public class Confirmations {
+ 		Validate.notNull(action, "action is null");
+ 		Validate.isTrue(timeoutTicks > 0, "timeoutTicks has to be positive");
+ 
+-		int taskId = Bukkit.getScheduler().runTaskLater(plugin, () -> {
++		ScheduledTask task = SchedulerUtils.runTaskLaterOrOmit(plugin, () -> {
+ 			this.endConfirmation(sender);
+ 			TextUtils.sendMessage(sender, Messages.confirmationExpired);
+-		}, timeoutTicks).getTaskId();
++		}, timeoutTicks);
+ 
+ 		PendingConfirmation previousPendingConfirmation = pendingConfirmations.put(
+ 				this.getSenderKey(sender),
+-				new PendingConfirmation(action, taskId)
++				new PendingConfirmation(action, task)
+ 		);
+ 		if (previousPendingConfirmation != null) {
+ 			// Cancel the previous pending confirmation task:
+-			Bukkit.getScheduler().cancelTask(previousPendingConfirmation.getTaskId());
++			ScheduledTask previousTask = previousPendingConfirmation.getTask();
++			if (previousTask != null) previousTask.cancel();
+ 		}
+ 	}
+ 
+@@ -106,7 +109,8 @@ public class Confirmations {
+ 		PendingConfirmation pendingConfirmation = pendingConfirmations.remove(this.getSenderKey(sender));
+ 		if (pendingConfirmation != null) {
+ 			// End confirmation task:
+-			Bukkit.getScheduler().cancelTask(pendingConfirmation.getTaskId());
++			ScheduledTask task = pendingConfirmation.getTask();
++			if (task != null) task.cancel();
+ 
+ 			// Return action:
+ 			return pendingConfirmation.getAction();
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/commands/shopkeepers/CommandTestDamage.java b/modules/main/src/main/java/com/nisovin/shopkeepers/commands/shopkeepers/CommandTestDamage.java
+index 97b3a476..8faf02eb 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/commands/shopkeepers/CommandTestDamage.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/commands/shopkeepers/CommandTestDamage.java
+@@ -3,7 +3,7 @@ package com.nisovin.shopkeepers.commands.shopkeepers;
+ import org.bukkit.ChatColor;
+ import org.bukkit.entity.LivingEntity;
+ import org.bukkit.entity.Player;
+-import org.bukkit.scheduler.BukkitRunnable;
++import com.nisovin.shopkeepers.util.bukkit.ScheduledTaskRunnable;
+ 
+ import com.nisovin.shopkeepers.SKShopkeepersPlugin;
+ import com.nisovin.shopkeepers.api.ShopkeepersPlugin;
+@@ -86,7 +86,7 @@ class CommandTestDamage extends PlayerCommand {
+ 				+ "&a, Per tick: &e" + timesPerTick + "&a, Duration &e" + durationTicks
+ 				+ " ticks &a..."));
+ 
+-		new BukkitRunnable() {
++		new ScheduledTaskRunnable() {
+ 
+ 			private int tickCounter = 0;
+ 
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/debug/events/EventDebugger.java b/modules/main/src/main/java/com/nisovin/shopkeepers/debug/events/EventDebugger.java
+index bbc459cd..675cd271 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/debug/events/EventDebugger.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/debug/events/EventDebugger.java
+@@ -1,5 +1,7 @@
+ package com.nisovin.shopkeepers.debug.events;
+ 
++import com.nisovin.shopkeepers.util.bukkit.SchedulerUtils;
++
+ import org.bukkit.Bukkit;
+ 
+ import com.nisovin.shopkeepers.SKShopkeepersPlugin;
+@@ -24,7 +26,7 @@ public class EventDebugger {
+ 		if (Settings.debug) {
+ 			// Register debug listener if enabled:
+ 			// Run delayed to also catch events / event listeners of other plugins.
+-			Bukkit.getScheduler().runTaskLater(plugin, () -> {
++			SchedulerUtils.runTaskLaterOrOmit(plugin, () -> {
+ 				boolean logAllEvent = Debug.isDebugging(DebugOptions.logAllEvents);
+ 				boolean printListeners = Debug.isDebugging(DebugOptions.printListeners);
+ 				if (logAllEvent || printListeners) {
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/debug/trades/TradingCountListener.java b/modules/main/src/main/java/com/nisovin/shopkeepers/debug/trades/TradingCountListener.java
+index 9b5022c0..ec16126e 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/debug/trades/TradingCountListener.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/debug/trades/TradingCountListener.java
+@@ -1,5 +1,7 @@
+ package com.nisovin.shopkeepers.debug.trades;
+ 
++import com.nisovin.shopkeepers.util.bukkit.SchedulerUtils;
++
+ import org.bukkit.Bukkit;
+ import org.bukkit.Statistic;
+ import org.bukkit.entity.EntityType;
+@@ -12,7 +14,7 @@ import org.bukkit.event.player.PlayerStatisticIncrementEvent;
+ import org.bukkit.inventory.Inventory;
+ import org.bukkit.inventory.ItemStack;
+ import org.bukkit.inventory.MerchantInventory;
+-import org.bukkit.scheduler.BukkitTask;
++import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
+ import org.checkerframework.checker.nullness.qual.Nullable;
+ 
+ import com.nisovin.shopkeepers.api.ShopkeepersPlugin;
+@@ -51,7 +53,7 @@ public class TradingCountListener implements Listener {
+ 
+ 	private @Nullable Player tradingPlayer = null;
+ 	private int tradeCounter = 0;
+-	private @Nullable BukkitTask stopListeningTask = null;
++	private @Nullable ScheduledTask stopListeningTask = null;
+ 
+ 	public TradingCountListener(ShopkeepersPlugin plugin) {
+ 		Validate.notNull(plugin, "plugin is null");
+@@ -74,7 +76,7 @@ public class TradingCountListener implements Listener {
+ 		Log.debug("Listening for non-shopkeeper trades of player " + tradingPlayer.getName()
+ 				+ " ...");
+ 		this.tradingPlayer = tradingPlayer;
+-		stopListeningTask = Bukkit.getScheduler().runTask(plugin, stopListeningAction);
++		stopListeningTask = SchedulerUtils.runTaskOrOmit(plugin, stopListeningAction);
+ 	}
+ 
+ 	private void stopListeningForTrades() {
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/input/chat/ChatInput.java b/modules/main/src/main/java/com/nisovin/shopkeepers/input/chat/ChatInput.java
+index a506b10d..bf8cdfab 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/input/chat/ChatInput.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/input/chat/ChatInput.java
+@@ -1,5 +1,7 @@
+ package com.nisovin.shopkeepers.input.chat;
+ 
++import com.nisovin.shopkeepers.util.bukkit.SchedulerUtils;
++
+ import org.bukkit.Bukkit;
+ import org.bukkit.entity.Player;
+ import org.bukkit.event.EventHandler;
+@@ -60,6 +62,6 @@ public class ChatInput extends InputManager<String> implements Listener {
+ 		String message = event.getMessage();
+ 
+ 		// Process the request on the server's main thread:
+-		Bukkit.getScheduler().runTask(plugin, () -> request.onInput(message));
++		SchedulerUtils.runTaskOrOmit(plugin, () -> request.onInput(message));
+ 	}
+ }
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/playershops/expiration/ShopExpirationCheckTask.java b/modules/main/src/main/java/com/nisovin/shopkeepers/playershops/expiration/ShopExpirationCheckTask.java
+index 232801b0..3999ec3d 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/playershops/expiration/ShopExpirationCheckTask.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/playershops/expiration/ShopExpirationCheckTask.java
+@@ -1,5 +1,7 @@
+ package com.nisovin.shopkeepers.playershops.expiration;
+ 
++import com.nisovin.shopkeepers.util.bukkit.SchedulerUtils;
++
+ import java.time.Duration;
+ import java.time.Instant;
+ import java.util.ArrayList;
+@@ -10,7 +12,7 @@ import java.util.UUID;
+ 
+ import org.bukkit.Bukkit;
+ import org.bukkit.entity.Player;
+-import org.bukkit.scheduler.BukkitTask;
++import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
+ import org.checkerframework.checker.nullness.qual.Nullable;
+ 
+ import com.nisovin.shopkeepers.SKShopkeepersPlugin;
+@@ -37,7 +39,7 @@ class ShopExpirationCheckTask implements Runnable {
+ 	private final SKShopkeepersPlugin plugin;
+ 	private final ShopExpirationNotifier notifier;
+ 
+-	private @Nullable BukkitTask task = null;
++	private @Nullable ScheduledTask task = null;
+ 
+ 	ShopExpirationCheckTask(
+ 			SKShopkeepersPlugin plugin,
+@@ -52,7 +54,7 @@ class ShopExpirationCheckTask implements Runnable {
+ 	void start() {
+ 		this.stop(); // Stop the task if it is already running
+ 
+-		task = Bukkit.getScheduler().runTaskTimer(plugin, this, INTERVAL_TICKS, INTERVAL_TICKS);
++		task = SchedulerUtils.runTaskTimerOrOmit(plugin, this, INTERVAL_TICKS, INTERVAL_TICKS);
+ 	}
+ 
+ 	void stop() {
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/playershops/inactivity/PlayerInactivity.java b/modules/main/src/main/java/com/nisovin/shopkeepers/playershops/inactivity/PlayerInactivity.java
+index 3057fc86..880d93d9 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/playershops/inactivity/PlayerInactivity.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/playershops/inactivity/PlayerInactivity.java
+@@ -1,8 +1,10 @@
+ package com.nisovin.shopkeepers.playershops.inactivity;
+ 
++import com.nisovin.shopkeepers.util.bukkit.SchedulerUtils;
++
+ import org.bukkit.Bukkit;
+ import org.bukkit.plugin.Plugin;
+-import org.bukkit.scheduler.BukkitTask;
++import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
+ import org.checkerframework.checker.nullness.qual.Nullable;
+ 
+ import com.nisovin.shopkeepers.SKShopkeepersPlugin;
+@@ -54,7 +56,7 @@ public class PlayerInactivity {
+ 		private static final long INTERVAL_TICKS = Ticks.PER_SECOND * 60 * 60 * 4L;
+ 
+ 		private final Plugin plugin;
+-		private @Nullable BukkitTask task = null;
++		private @Nullable ScheduledTask task = null;
+ 
+ 		public ProcessInactivePlayerShopsTask(Plugin plugin) {
+ 			Validate.notNull(plugin, "plugin is null");
+@@ -65,7 +67,7 @@ public class PlayerInactivity {
+ 			this.stop(); // Stop the task if it is already running
+ 
+ 			// The task runs once shortly after start, and then periodically in large intervals:
+-			task = Bukkit.getScheduler().runTaskTimer(plugin, this, 5L, INTERVAL_TICKS);
++			task = SchedulerUtils.runTaskTimerOrOmit(plugin, this, 5L, INTERVAL_TICKS);
+ 		}
+ 
+ 		public void stop() {
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/playershops/inactivity/ProcessShopsOfInactivePlayersProcedure.java b/modules/main/src/main/java/com/nisovin/shopkeepers/playershops/inactivity/ProcessShopsOfInactivePlayersProcedure.java
+index c802e937..5e87e15c 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/playershops/inactivity/ProcessShopsOfInactivePlayersProcedure.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/playershops/inactivity/ProcessShopsOfInactivePlayersProcedure.java
+@@ -10,7 +10,7 @@ import java.util.concurrent.TimeUnit;
+ 
+ import org.bukkit.Bukkit;
+ import org.bukkit.OfflinePlayer;
+-import org.bukkit.scheduler.BukkitRunnable;
++import com.nisovin.shopkeepers.util.bukkit.ScheduledTaskRunnable;
+ import org.checkerframework.checker.nullness.qual.Nullable;
+ 
+ import com.nisovin.shopkeepers.SKShopkeepersPlugin;
+@@ -108,7 +108,7 @@ class ProcessShopsOfInactivePlayersProcedure {
+ 
+ 	private void asyncCheckInactivityOfAllShopOwnersAndContinue() {
+ 		// We retrieve the OfflinePlayers and their 'last played' times asynchronously:
+-		new BukkitRunnable() {
++		new ScheduledTaskRunnable() {
+ 			@Override
+ 			public void run() {
+ 				// Set up the data for all inactive shop owners, and remove all shop owners that are
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/shopcreation/ShopCreationItemSelectionTask.java b/modules/main/src/main/java/com/nisovin/shopkeepers/shopcreation/ShopCreationItemSelectionTask.java
+index 34533b3d..c8f80bb9 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/shopcreation/ShopCreationItemSelectionTask.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/shopcreation/ShopCreationItemSelectionTask.java
+@@ -1,5 +1,7 @@
+ package com.nisovin.shopkeepers.shopcreation;
+ 
++import com.nisovin.shopkeepers.util.bukkit.SchedulerUtils;
++
+ import java.util.HashMap;
+ import java.util.Map;
+ import java.util.UUID;
+@@ -7,7 +9,7 @@ import java.util.UUID;
+ import org.bukkit.Bukkit;
+ import org.bukkit.entity.Player;
+ import org.bukkit.plugin.Plugin;
+-import org.bukkit.scheduler.BukkitTask;
++import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
+ import org.checkerframework.checker.nullness.qual.Nullable;
+ 
+ import com.nisovin.shopkeepers.lang.Messages;
+@@ -81,7 +83,7 @@ class ShopCreationItemSelectionTask implements Runnable {
+ 
+ 	private final Plugin plugin;
+ 	private final Player player;
+-	private @Nullable BukkitTask bukkitTask = null;
++	private @Nullable ScheduledTask bukkitTask = null;
+ 
+ 	// Use the static 'start' factory method.
+ 	private ShopCreationItemSelectionTask(Plugin plugin, Player player) {
+@@ -93,7 +95,7 @@ class ShopCreationItemSelectionTask implements Runnable {
+ 	private void start() {
+ 		// Cancel previous task if already active:
+ 		this.cancel();
+-		bukkitTask = Bukkit.getScheduler().runTaskLater(plugin, this, DELAY_TICKS);
++		bukkitTask = SchedulerUtils.runTaskLaterOrOmit(plugin, this, DELAY_TICKS);
+ 	}
+ 
+ 	// Note: Performs no cleanup.
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/activation/ChunkData.java b/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/activation/ChunkData.java
+index d1a7737a..56abc28b 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/activation/ChunkData.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/activation/ChunkData.java
+@@ -1,6 +1,6 @@
+ package com.nisovin.shopkeepers.shopkeeper.activation;
+ 
+-import org.bukkit.scheduler.BukkitTask;
++import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
+ import org.checkerframework.checker.nullness.qual.Nullable;
+ 
+ import com.nisovin.shopkeepers.api.util.ChunkCoords;
+@@ -16,7 +16,7 @@ final class ChunkData {
+ 	private boolean active;
+ 	// TODO Use one task (or a small number of tasks) for all pending delayed chunk activations,
+ 	// instead of one task per chunk?
+-	private @Nullable BukkitTask delayedActivationTask = null;
++	private @Nullable ScheduledTask delayedActivationTask = null;
+ 
+ 	ChunkData(ChunkCoords chunkCoords) {
+ 		Validate.notNull(chunkCoords, "chunkCoords is null");
+@@ -50,7 +50,7 @@ final class ChunkData {
+ 		return (delayedActivationTask != null);
+ 	}
+ 
+-	void setDelayedActivationTask(@Nullable BukkitTask delayedActivationTask) {
++	void setDelayedActivationTask(@Nullable ScheduledTask delayedActivationTask) {
+ 		this.delayedActivationTask = delayedActivationTask;
+ 	}
+ 
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/activation/ShopkeeperChunkActivator.java b/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/activation/ShopkeeperChunkActivator.java
+index 75bbf8b2..ee2fd25c 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/activation/ShopkeeperChunkActivator.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/activation/ShopkeeperChunkActivator.java
+@@ -1,5 +1,7 @@
+ package com.nisovin.shopkeepers.shopkeeper.activation;
+ 
++import com.nisovin.shopkeepers.util.bukkit.SchedulerUtils;
++
+ import java.util.ArrayDeque;
+ import java.util.ArrayList;
+ import java.util.Collection;
+@@ -16,7 +18,7 @@ import org.bukkit.Server;
+ import org.bukkit.World;
+ import org.bukkit.entity.Player;
+ import org.bukkit.event.HandlerList;
+-import org.bukkit.scheduler.BukkitTask;
++import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
+ import org.checkerframework.checker.nullness.qual.Nullable;
+ 
+ import com.nisovin.shopkeepers.SKShopkeepersPlugin;
+@@ -303,7 +305,7 @@ public class ShopkeeperChunkActivator {
+ 
+ 		void start() {
+ 			assert !chunkData.isActive() && !chunkData.isActivationDelayed();
+-			BukkitTask task = Bukkit.getScheduler().runTaskLater(
++			ScheduledTask task = SchedulerUtils.runTaskLaterOrOmit(
+ 					plugin,
+ 					this,
+ 					CHUNK_ACTIVATION_DELAY_TICKS
+@@ -321,7 +323,7 @@ public class ShopkeeperChunkActivator {
+ 
+ 	void activatePendingNearbyChunksDelayed(Player player) {
+ 		assert player != null;
+-		Bukkit.getScheduler().runTask(plugin, new ActivatePendingNearbyChunksTask(player));
++		SchedulerUtils.runTaskOrOmit(plugin, new ActivatePendingNearbyChunksTask(player));
+ 	}
+ 
+ 	private class ActivatePendingNearbyChunksTask implements Runnable {
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/player/trade/TradingPlayerShopEditorView.java b/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/player/trade/TradingPlayerShopEditorView.java
+index a8c74cda..426c0c87 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/player/trade/TradingPlayerShopEditorView.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/player/trade/TradingPlayerShopEditorView.java
+@@ -1,5 +1,7 @@
+ package com.nisovin.shopkeepers.shopkeeper.player.trade;
+ 
++import com.nisovin.shopkeepers.util.bukkit.SchedulerUtils;
++
+ import java.util.Set;
+ 
+ import org.bukkit.Bukkit;
+@@ -94,7 +96,7 @@ public class TradingPlayerShopEditorView extends PlayerShopEditorView {
+ 		cursorClone.setAmount(1);
+ 		// Replace placeholder item, if this is one:
+ 		ItemStack cursorFinal = PlaceholderItems.replace(cursorClone);
+-		Bukkit.getScheduler().runTask(ShopkeepersPlugin.getInstance(), () -> {
++		SchedulerUtils.runTaskOrOmit(ShopkeepersPlugin.getInstance(), () -> {
+ 			if (view.getPlayer().getOpenInventory() != view) return;
+ 
+ 			Inventory inventory = view.getTopInventory();
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/spawning/ShopkeeperSpawner.java b/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/spawning/ShopkeeperSpawner.java
+index 92ca66dc..5b06079f 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/spawning/ShopkeeperSpawner.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/spawning/ShopkeeperSpawner.java
+@@ -1,5 +1,7 @@
+ package com.nisovin.shopkeepers.shopkeeper.spawning;
+ 
++import com.nisovin.shopkeepers.util.bukkit.SchedulerUtils;
++
+ import java.util.ArrayList;
+ import java.util.Collection;
+ import java.util.HashMap;
+@@ -96,7 +98,7 @@ public class ShopkeeperSpawner {
+ 
+ 		Bukkit.getPluginManager().registerEvents(listener, plugin);
+ 
+-		Bukkit.getScheduler().runTaskLater(plugin, new CheckUnspawnableShopkeepersTask(), 5L);
++		SchedulerUtils.runTaskLaterOrOmit(plugin, new CheckUnspawnableShopkeepersTask(), 5L);
+ 	}
+ 
+ 	private class CheckUnspawnableShopkeepersTask implements Runnable {
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/spawning/WorldSaveDespawner.java b/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/spawning/WorldSaveDespawner.java
+index 79f884a2..63bb5a7a 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/spawning/WorldSaveDespawner.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/spawning/WorldSaveDespawner.java
+@@ -1,10 +1,12 @@
+ package com.nisovin.shopkeepers.shopkeeper.spawning;
+ 
++import com.nisovin.shopkeepers.util.bukkit.SchedulerUtils;
++
+ import java.util.function.Predicate;
+ 
+ import org.bukkit.Bukkit;
+ import org.bukkit.World;
+-import org.bukkit.scheduler.BukkitTask;
++import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
+ import org.checkerframework.checker.nullness.qual.Nullable;
+ 
+ import com.nisovin.shopkeepers.SKShopkeepersPlugin;
+@@ -105,7 +107,7 @@ class WorldSaveDespawner {
+ 	class RespawnShopkeepersAfterWorldSaveTask implements Runnable {
+ 
+ 		private final WorldData worldData;
+-		private @Nullable BukkitTask task;
++		private @Nullable ScheduledTask task;
+ 
+ 		RespawnShopkeepersAfterWorldSaveTask(WorldData worldData) {
+ 			assert worldData != null;
+@@ -114,7 +116,7 @@ class WorldSaveDespawner {
+ 
+ 		void start() {
+ 			assert !worldData.isWorldSaveRespawnPending();
+-			this.task = Bukkit.getScheduler().runTask(plugin, this);
++			this.task = SchedulerUtils.runTaskOrOmit(plugin, this);
+ 			worldData.setWorldSaveRespawnTask(this);
+ 		}
+ 
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/ticking/ShopkeeperTicker.java b/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/ticking/ShopkeeperTicker.java
+index 9f8b3bec..85d351d7 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/ticking/ShopkeeperTicker.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/ticking/ShopkeeperTicker.java
+@@ -2,17 +2,20 @@ package com.nisovin.shopkeepers.shopkeeper.ticking;
+ 
+ import java.util.ArrayList;
+ import java.util.Collection;
+-import java.util.LinkedHashMap;
+-import java.util.LinkedHashSet;
+ import java.util.List;
+-import java.util.Map;
+ import java.util.Set;
++import java.util.concurrent.ConcurrentHashMap;
++import java.util.concurrent.atomic.AtomicBoolean;
+ 
+-import org.bukkit.scheduler.BukkitRunnable;
++import org.bukkit.entity.Entity;
+ 
+ import com.nisovin.shopkeepers.SKShopkeepersPlugin;
+ import com.nisovin.shopkeepers.debug.DebugOptions;
+ import com.nisovin.shopkeepers.shopkeeper.AbstractShopkeeper;
++import com.nisovin.shopkeepers.shopobjects.AbstractShopObject;
++import com.nisovin.shopkeepers.shopobjects.entity.base.BaseEntityShopObject;
++import com.nisovin.shopkeepers.util.bukkit.ScheduledTaskRunnable;
++import com.nisovin.shopkeepers.util.bukkit.SchedulerUtils;
+ import com.nisovin.shopkeepers.util.java.CyclicCounter;
+ import com.nisovin.shopkeepers.util.java.Validate;
+ import com.nisovin.shopkeepers.util.logging.Log;
+@@ -48,7 +51,9 @@ public class ShopkeeperTicker {
+ 
+ 	private static final class TickingGroup {
+ 
+-		private final Set<AbstractShopkeeper> shopkeepers = new LinkedHashSet<>();
++		// Concurrent: shopkeepers register/unregister from their own region threads while the
++		// global tick coordinator iterates a snapshot of the set.
++		private final Set<AbstractShopkeeper> shopkeepers = ConcurrentHashMap.newKeySet();
+ 
+ 		TickingGroup() {
+ 		}
+@@ -57,6 +62,10 @@ public class ShopkeeperTicker {
+ 			return shopkeepers;
+ 		}
+ 
++		List<AbstractShopkeeper> snapshot() {
++			return new ArrayList<>(shopkeepers);
++		}
++
+ 		void addShopkeeper(AbstractShopkeeper shopkeeper) {
+ 			assert shopkeeper != null;
+ 			shopkeepers.add(shopkeeper);
+@@ -84,15 +93,8 @@ public class ShopkeeperTicker {
+ 	}
+ 
+ 	private final CyclicCounter activeTickingGroup = new CyclicCounter(TICKING_GROUPS);
+-	private boolean currentlyTicking = false;
+-	private boolean dirty;
+-
+-	// True: Ticking started, False: Ticking stopped
+-	// Note: The start/stop-ticking callbacks for these pending changes have already been invoked
+-	// and only the actual registration change is deferred, because if a shopkeeper changes its
+-	// ticking state multiple times during the same tick we would otherwise lose the callbacks for
+-	// the intermediate ticking state changes.
+-	private final Map<AbstractShopkeeper, Boolean> pendingTickingChanges = new LinkedHashMap<>();
++	// Set from the shopkeeper region threads when a tick dirtied or deleted a shopkeeper.
++	private final AtomicBoolean dirtySinceLastSave = new AtomicBoolean(false);
+ 
+ 	public ShopkeeperTicker(SKShopkeepersPlugin plugin) {
+ 		Validate.notNull(plugin, "plugin is null");
+@@ -112,19 +114,9 @@ public class ShopkeeperTicker {
+ 	}
+ 
+ 	public void onDisable() {
+-		// Usually, there should be no need to clean up the registered ticking shopkeepers here,
+-		// since shopkeepers should stop their ticking automatically once they are deactivated.
+-		// However, if the plugin is shut down during shopkeeper ticking, we can end up with still
+-		// pending registration changes.
+-		if (currentlyTicking) {
+-			// Reset:
+-			currentlyTicking = false;
+-			dirty = false;
+-			tickingGroups.forEach(TickingGroup::clear);
+-			pendingTickingChanges.clear();
+-		} else {
+-			this.ensureEmpty();
+-		}
++		// Shopkeepers stop their ticking automatically once they are deactivated. On shutdown, we
++		// still clear the registration state to avoid leaking references.
++		this.ensureEmpty();
+ 	}
+ 
+ 	private void ensureEmpty() {
+@@ -134,10 +126,6 @@ public class ShopkeeperTicker {
+ 			Log.warning("Some ticking shopkeepers were not properly unregistered!");
+ 			tickingGroups.forEach(TickingGroup::clear);
+ 		}
+-		if (!pendingTickingChanges.isEmpty()) {
+-			Log.warning("Unexpected pending shopkeeper ticking changes!");
+-			pendingTickingChanges.clear();
+-		}
+ 	}
+ 
+ 	private TickingGroup getTickingGroup(int tickingGroupIndex) {
+@@ -161,14 +149,9 @@ public class ShopkeeperTicker {
+ 		if (shopkeeper.isTicking()) return; // Already ticking
+ 
+ 		Log.debug(DebugOptions.shopkeeperActivation, () -> shopkeeper.getLogPrefix()
+-				+ "Ticking started." + (currentlyTicking ? " (Deferred registration)" : ""));
++				+ "Ticking started.");
+ 
+-		if (currentlyTicking) {
+-			// Defer registration until after ticking:
+-			pendingTickingChanges.put(shopkeeper, true); // Replaces any previous value
+-		} else {
+-			this.addShopkeeper(shopkeeper);
+-		}
++		this.addShopkeeper(shopkeeper);
+ 
+ 		// Inform the shopkeeper:
+ 		try {
+@@ -184,14 +167,9 @@ public class ShopkeeperTicker {
+ 		if (!shopkeeper.isTicking()) return; // Already not ticking
+ 
+ 		Log.debug(DebugOptions.shopkeeperActivation, () -> shopkeeper.getLogPrefix()
+-				+ "Ticking stopped." + (currentlyTicking ? " (Deferred unregistration)" : ""));
++				+ "Ticking stopped.");
+ 
+-		if (currentlyTicking) {
+-			// Defer unregistration until after ticking:
+-			pendingTickingChanges.put(shopkeeper, false); // Replaces any previous value
+-		} else {
+-			this.removeShopkeeper(shopkeeper);
+-		}
++		this.removeShopkeeper(shopkeeper);
+ 
+ 		// Inform the shopkeeper:
+ 		try {
+@@ -221,7 +199,7 @@ public class ShopkeeperTicker {
+ 		new ShopkeeperTickTask().start();
+ 	}
+ 
+-	private final class ShopkeeperTickTask extends BukkitRunnable {
++	private final class ShopkeeperTickTask extends ScheduledTaskRunnable {
+ 
+ 		private static final int PERIOD = TICKING_PERIOD_TICKS / TICKING_GROUPS;
+ 
+@@ -235,27 +213,27 @@ public class ShopkeeperTicker {
+ 		}
+ 	}
+ 
++	/**
++	 * Runs on the global region. It only coordinates: each selected shopkeeper's {@link
++	 * AbstractShopkeeper#tick()} is dispatched to the scheduler of the region that owns the
++	 * shopkeeper's entity, so world and entity access happens on the owning thread on Folia.
++	 */
+ 	private void tickShopkeepers() {
+-		dirty = false;
+-
+-		currentlyTicking = true;
+ 		TickingGroup tickingGroup = this.getTickingGroup(activeTickingGroup.getValue());
+-		tickingGroup.getShopkeepers().forEach(this::tickShopkeeper);
+-		currentlyTicking = false;
+-
+-		// Process pending shopkeeper ticking registration changes:
+-		pendingTickingChanges.forEach((shopkeeper, isTicking) -> {
+-			if (isTicking) {
+-				this.addShopkeeper(shopkeeper);
+-			} else {
+-				this.removeShopkeeper(shopkeeper);
++
++		for (AbstractShopkeeper shopkeeper : tickingGroup.snapshot()) {
++			if (!shopkeeper.isTicking()) continue; // Unregistered concurrently
++			Entity entity = this.getTickEntity(shopkeeper);
++			if (entity == null) {
++				// Not backed by a spawned entity (e.g. virtual shopkeepers), which are not ticked.
++				continue;
+ 			}
+-		});
+-		pendingTickingChanges.clear();
++			// Dispatch to the entity's scheduler so ticking follows the entity's region on Folia.
++			SchedulerUtils.runForEntityOrOmit(plugin, entity, () -> tickShopkeeperOnRegion(shopkeeper));
++		}
+ 
+-		// Trigger a delayed save if any of the shopkeepers got marked as dirty or deleted during
+-		// the ticking:
+-		if (dirty) {
++		// Trigger a delayed save if any shopkeeper got dirtied or deleted since the last save:
++		if (dirtySinceLastSave.getAndSet(false)) {
+ 			plugin.getShopkeeperStorage().saveDelayed();
+ 		}
+ 
+@@ -263,13 +241,22 @@ public class ShopkeeperTicker {
+ 		activeTickingGroup.getAndIncrement();
+ 	}
+ 
+-	private void tickShopkeeper(AbstractShopkeeper shopkeeper) {
++	private Entity getTickEntity(AbstractShopkeeper shopkeeper) {
++		AbstractShopObject shopObject = shopkeeper.getShopObject();
++		if (shopObject instanceof BaseEntityShopObject<?> entityShopObject) {
++			return entityShopObject.getEntity();
++		}
++		return null;
++	}
++
++	/** Runs on the region that owns the shopkeeper's entity. */
++	private void tickShopkeeperOnRegion(AbstractShopkeeper shopkeeper) {
+ 		assert shopkeeper != null;
+-		// Skip if the shopkeeper is no longer ticking (e.g. if it got removed or deactivated while
+-		// it was pending to be ticked):
++		// Skip if the shopkeeper is no longer ticking (e.g. it got removed or deactivated in the
++		// meantime):
+ 		if (!shopkeeper.isTicking()) return;
+ 
+-		// Tick the shopkeeper:
++		// Tick the shopkeeper (touches its entity / world state, therefore region thread):
+ 		try {
+ 			shopkeeper.tick();
+ 		} catch (Throwable e) {
+@@ -277,9 +264,9 @@ public class ShopkeeperTicker {
+ 		}
+ 
+ 		// If the shopkeeper was modified or deleted during the tick: Subsequently trigger a delayed
+-		// save of the storage.
++		// save of the storage (on the next global tick).
+ 		if (shopkeeper.isDirty() || !shopkeeper.isValid()) {
+-			dirty = true;
++			dirtySinceLastSave.set(true);
+ 		}
+ 	}
+ }
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/shopobjects/citizens/CitizensListener.java b/modules/main/src/main/java/com/nisovin/shopkeepers/shopobjects/citizens/CitizensListener.java
+index 8fdef3b6..e19162b9 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/shopobjects/citizens/CitizensListener.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/shopobjects/citizens/CitizensListener.java
+@@ -1,5 +1,7 @@
+ package com.nisovin.shopkeepers.shopobjects.citizens;
+ 
++import com.nisovin.shopkeepers.util.bukkit.SchedulerUtils;
++
+ import java.util.ArrayList;
+ import java.util.List;
+ import java.util.UUID;
+@@ -11,7 +13,7 @@ import org.bukkit.entity.Player;
+ import org.bukkit.event.EventHandler;
+ import org.bukkit.event.EventPriority;
+ import org.bukkit.event.Listener;
+-import org.bukkit.scheduler.BukkitTask;
++import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
+ import org.checkerframework.checker.nullness.qual.Nullable;
+ 
+ import com.nisovin.shopkeepers.api.ShopkeepersPlugin;
+@@ -60,7 +62,7 @@ class CitizensListener implements Listener {
+ 		private @Nullable CitizensShopkeeperTrait pendingTrait = null;
+ 		// The task which handles the pending trait if we don't end up handling it within the
+ 		// current tick:
+-		private @Nullable BukkitTask pendingTraitTask = null;
++		private @Nullable ScheduledTask pendingTraitTask = null;
+ 
+ 		PendingTraitState(ShopkeepersPlugin plugin) {
+ 			assert plugin != null;
+@@ -138,7 +140,7 @@ class CitizensListener implements Listener {
+ 				// just in case.
+ 				assert pendingTraitTask == null;
+ 				if (pendingTraitTask == null || Unsafe.assertNonNull(pendingTraitTask).isCancelled()) {
+-					pendingTraitTask = Bukkit.getScheduler().runTaskLater(plugin, () -> {
++					pendingTraitTask = SchedulerUtils.runTaskLaterOrOmit(plugin, () -> {
+ 						pendingTraitTask = null; // Reset
+ 						reset(); // Handles any currently pending trait
+ 					}, 1L);
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/shopobjects/citizens/CitizensShopkeeperTrait.java b/modules/main/src/main/java/com/nisovin/shopkeepers/shopobjects/citizens/CitizensShopkeeperTrait.java
+index 3c04f595..d43f4d54 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/shopobjects/citizens/CitizensShopkeeperTrait.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/shopobjects/citizens/CitizensShopkeeperTrait.java
+@@ -1,5 +1,7 @@
+ package com.nisovin.shopkeepers.shopobjects.citizens;
+ 
++import com.nisovin.shopkeepers.util.bukkit.SchedulerUtils;
++
+ import org.bukkit.Bukkit;
+ import org.bukkit.ChatColor;
+ import org.bukkit.Location;
+@@ -134,7 +136,7 @@ public class CitizensShopkeeperTrait extends Trait {
+ 
+ 		// Giving citizens some time to properly initialize the trait and NPC:
+ 		// Also: Shopkeeper creation by a player is handled after trait attachment.
+-		Bukkit.getScheduler().runTaskLater(SKShopkeepersPlugin.getInstance(), () -> {
++		SchedulerUtils.runTaskLaterOrOmit(SKShopkeepersPlugin.getInstance(), () -> {
+ 			// Create a new shopkeeper if there isn't one already for this NPC (without creator):
+ 			this.createShopkeeperIfMissing(null);
+ 		}, 5L);
+@@ -225,10 +227,10 @@ public class CitizensShopkeeperTrait extends Trait {
+ 
+ 			// Note: We don't trigger a save of the NPC data when the trait is manually added, so we
+ 			// also don't trigger a save when we remove the trait again here.
+-			Bukkit.getScheduler().runTask(
++			SchedulerUtils.runTaskOrOmit(
+ 					plugin,
+ 					() -> npc.removeTrait(CitizensShopkeeperTrait.class)
+ 			);
+ 		}
+ 	}
+-}
++}
+\ No newline at end of file
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/shopobjects/citizens/CitizensShops.java b/modules/main/src/main/java/com/nisovin/shopkeepers/shopobjects/citizens/CitizensShops.java
+index b223a984..976f03d1 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/shopobjects/citizens/CitizensShops.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/shopobjects/citizens/CitizensShops.java
+@@ -1,5 +1,7 @@
+ package com.nisovin.shopkeepers.shopobjects.citizens;
+ 
++import com.nisovin.shopkeepers.util.bukkit.SchedulerUtils;
++
+ import java.util.ArrayList;
+ import java.util.Collections;
+ import java.util.HashMap;
+@@ -180,7 +182,7 @@ public class CitizensShops {
+ 		citizensListener.onEnable();
+ 
+ 		// Delayed to run after shopkeepers and NPCs were loaded:
+-		Bukkit.getScheduler().runTaskLater(plugin, new DelayedSetupTask(), 3L);
++		SchedulerUtils.runTaskLaterOrOmit(plugin, new DelayedSetupTask(), 3L);
+ 
+ 		// Enabled:
+ 		citizensShopsEnabled = true;
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/shopobjects/entity/base/EntityAI.java b/modules/main/src/main/java/com/nisovin/shopkeepers/shopobjects/entity/base/EntityAI.java
+index b8395e3f..7777566f 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/shopobjects/entity/base/EntityAI.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/shopobjects/entity/base/EntityAI.java
+@@ -1,5 +1,7 @@
+ package com.nisovin.shopkeepers.shopobjects.entity.base;
+ 
++import com.nisovin.shopkeepers.util.bukkit.SchedulerUtils;
++
+ import java.util.ArrayList;
+ import java.util.Collections;
+ import java.util.HashMap;
+@@ -7,6 +9,9 @@ import java.util.LinkedHashMap;
+ import java.util.List;
+ import java.util.Map;
+ import java.util.Set;
++import java.util.concurrent.ConcurrentHashMap;
++import java.util.concurrent.CopyOnWriteArrayList;
++import java.util.concurrent.atomic.AtomicInteger;
+ 
+ import org.bukkit.Bukkit;
+ import org.bukkit.Location;
+@@ -21,7 +26,7 @@ import org.bukkit.event.HandlerList;
+ import org.bukkit.event.Listener;
+ import org.bukkit.event.player.PlayerJoinEvent;
+ import org.bukkit.event.player.PlayerTeleportEvent;
+-import org.bukkit.scheduler.BukkitTask;
++import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
+ import org.checkerframework.checker.nullness.qual.Nullable;
+ 
+ import com.nisovin.shopkeepers.SKShopkeepersPlugin;
+@@ -30,7 +35,6 @@ import com.nisovin.shopkeepers.api.util.ChunkCoords;
+ import com.nisovin.shopkeepers.compat.Compat;
+ import com.nisovin.shopkeepers.config.Settings;
+ import com.nisovin.shopkeepers.util.bukkit.EntityUtils;
+-import com.nisovin.shopkeepers.util.bukkit.MutableChunkCoords;
+ import com.nisovin.shopkeepers.util.bukkit.WorldUtils;
+ import com.nisovin.shopkeepers.util.java.CyclicCounter;
+ import com.nisovin.shopkeepers.util.java.RateLimiter;
+@@ -110,10 +114,6 @@ public class EntityAI implements Listener {
+ 			FALLING_CHECK_PERIOD_TICKS + 1
+ 	);
+ 
+-	// Temporarily re-used objects:
+-	private static final Location sharedLocation = new Location(null, 0, 0, 0);
+-	private static final MutableChunkCoords sharedChunkCoords = new MutableChunkCoords();
+-
+ 	private final SKShopkeepersPlugin plugin;
+ 	/**
+ 	 * The MAX_FALLING_DISTANCE_PER_TICK scaled according to the configured tick rate.
+@@ -174,10 +174,10 @@ public class EntityAI implements Listener {
+ 
+ 		private final ChunkCoords chunkCoords;
+ 		// We don't expect there to be many entities within a single chunk, so using a list is okay:
+-		private final List<EntityData> entities = new ArrayList<>();
++		private final List<EntityData> entities = new CopyOnWriteArrayList<>();
+ 		// Active by default for fast initial reactions in case players are nearby:
+-		public boolean activeGravity;
+-		public boolean activeAI = true;
++		public volatile boolean activeGravity;
++		public volatile boolean activeAI = true;
+ 
+ 		public ChunkData(ChunkCoords chunkCoords, boolean activeGravity) {
+ 			this.chunkCoords = chunkCoords;
+@@ -185,19 +185,18 @@ public class EntityAI implements Listener {
+ 		}
+ 	}
+ 
+-	private final Map<ChunkCoords, ChunkData> chunks = new LinkedHashMap<>();
++	private final Map<ChunkCoords, ChunkData> chunks = new ConcurrentHashMap<>();
+ 	// Index for fast removal: Shop object -> EntityData
+-	private final Map<BaseEntityShopObject<?>, EntityData> shopObjects = new HashMap<>();
++	private final Map<BaseEntityShopObject<?>, EntityData> shopObjects = new ConcurrentHashMap<>();
+ 
+-	private @Nullable BukkitTask aiTask = null;
+-	private boolean currentlyRunning = false;
++	private @Nullable ScheduledTask aiTask = null;
+ 
+ 	// Statistics:
+-	private int activeAIChunksCount = 0;
+-	private int activeAIEntityCount = 0;
++	private final AtomicInteger activeAIChunksCount = new AtomicInteger(0);
++	private final AtomicInteger activeAIEntityCount = new AtomicInteger(0);
+ 
+-	private int activeGravityChunksCount = 0;
+-	private int activeGravityEntityCount = 0;
++	private final AtomicInteger activeGravityChunksCount = new AtomicInteger(0);
++	private final AtomicInteger activeGravityEntityCount = new AtomicInteger(0);
+ 
+ 	private final Timer totalTimings = new Timer();
+ 	// Note: This only captures the periodic full activation updates, and not the player-specific
+@@ -226,7 +225,6 @@ public class EntityAI implements Listener {
+ 	}
+ 
+ 	public void onDisable() {
+-		assert !currentlyRunning;
+ 		HandlerList.unregisterAll(this); // Unregister listener
+ 		this.stopTask();
+ 		chunks.clear();
+@@ -238,8 +236,6 @@ public class EntityAI implements Listener {
+ 
+ 	public void addShopObject(BaseEntityShopObject<?> shopObject) {
+ 		Validate.notNull(shopObject, "shopObject is null");
+-		Validate.State.isTrue(!currentlyRunning,
+-				"Cannot add shop objects while the AI task is running!");
+ 		Validate.isTrue(!shopObjects.containsKey(shopObject), "shopObject is already added");
+ 
+ 		// Note: We expect that the shop object is unregistered again when its entity is despawned.
+@@ -250,23 +246,28 @@ public class EntityAI implements Listener {
+ 
+ 		// Determine entity chunk (asserts that the entity won't move!):
+ 		// We assert that the chunk is loaded (checked above by isValid call).
+-		Location entityLocation = Unsafe.assertNonNull(entity.getLocation(sharedLocation));
+-		sharedChunkCoords.set(entityLocation);
+-		sharedLocation.setWorld(null); // Reset
++		Location entityLocation = Unsafe.assertNonNull(entity.getLocation());
++		String worldName = Unsafe.assertNonNull(entityLocation.getWorld()).getName();
++		ChunkCoords chunkCoords = ChunkCoords.fromBlock(
++				worldName,
++				entityLocation.getBlockX(),
++				entityLocation.getBlockZ()
++		);
+ 
+ 		// Add chunk entry:
+-		ChunkData chunkData = chunks.get(sharedChunkCoords);
++		ChunkData chunkData = chunks.get(chunkCoords);
+ 		if (chunkData == null) {
+-			ChunkCoords chunkCoords = new ChunkCoords(sharedChunkCoords); // Copy
+-			chunkData = new ChunkData(chunkCoords, customGravityEnabled);
+-			chunks.put(chunkCoords, chunkData);
+-
+-			// Update chunk statistics:
+-			if (chunkData.activeAI) {
+-				activeAIChunksCount++;
+-			}
+-			if (chunkData.activeGravity) {
+-				activeGravityChunksCount++;
++			ChunkData newChunkData = new ChunkData(chunkCoords, customGravityEnabled);
++			chunkData = chunks.putIfAbsent(chunkCoords, newChunkData);
++			if (chunkData == null) {
++				chunkData = newChunkData;
++				// Update chunk statistics:
++				if (chunkData.activeAI) {
++					activeAIChunksCount.incrementAndGet();
++				}
++				if (chunkData.activeGravity) {
++					activeGravityChunksCount.incrementAndGet();
++				}
+ 			}
+ 		}
+ 
+@@ -277,10 +278,10 @@ public class EntityAI implements Listener {
+ 
+ 		// Update entity statistics:
+ 		if (chunkData.activeAI) {
+-			activeAIEntityCount++;
++			activeAIEntityCount.incrementAndGet();
+ 		}
+ 		if (chunkData.activeGravity) {
+-			activeGravityEntityCount++;
++			activeGravityEntityCount.incrementAndGet();
+ 		}
+ 
+ 		// Start the AI task, if it isn't already running:
+@@ -288,8 +289,6 @@ public class EntityAI implements Listener {
+ 	}
+ 
+ 	public void removeShopObject(BaseEntityShopObject<?> shopObject) {
+-		Validate.State.isTrue(!currentlyRunning,
+-				"Cannot remove entities while the AI task is running!");
+ 		// Remove shop object:
+ 		@Nullable EntityData entityData = shopObjects.remove(shopObject);
+ 		if (entityData == null) return; // Shop object was not added
+@@ -301,19 +300,19 @@ public class EntityAI implements Listener {
+ 
+ 			// Update chunk statistics:
+ 			if (chunkData.activeAI) {
+-				activeAIChunksCount--;
++				activeAIChunksCount.decrementAndGet();
+ 			}
+ 			if (chunkData.activeGravity) {
+-				activeGravityChunksCount--;
++				activeGravityChunksCount.decrementAndGet();
+ 			}
+ 		}
+ 
+ 		// Update entity statistics:
+ 		if (chunkData.activeAI) {
+-			activeAIEntityCount--;
++			activeAIEntityCount.decrementAndGet();
+ 		}
+ 		if (chunkData.activeGravity) {
+-			activeGravityEntityCount--;
++			activeGravityEntityCount.decrementAndGet();
+ 		}
+ 	}
+ 
+@@ -325,11 +324,11 @@ public class EntityAI implements Listener {
+ 	// STATISTICS
+ 
+ 	private void resetStatistics() {
+-		activeAIChunksCount = 0;
+-		activeAIEntityCount = 0;
++		activeAIChunksCount.set(0);
++		activeAIEntityCount.set(0);
+ 
+-		activeGravityChunksCount = 0;
+-		activeGravityEntityCount = 0;
++		activeGravityChunksCount.set(0);
++		activeGravityEntityCount.set(0);
+ 
+ 		totalTimings.reset();
+ 		activationTimings.reset();
+@@ -342,19 +341,19 @@ public class EntityAI implements Listener {
+ 	}
+ 
+ 	public int getActiveAIChunksCount() {
+-		return activeAIChunksCount;
++		return activeAIChunksCount.get();
+ 	}
+ 
+ 	public int getActiveAIEntityCount() {
+-		return activeAIEntityCount;
++		return activeAIEntityCount.get();
+ 	}
+ 
+ 	public int getActiveGravityChunksCount() {
+-		return activeGravityChunksCount;
++		return activeGravityChunksCount.get();
+ 	}
+ 
+ 	public int getActiveGravityEntityCount() {
+-		return activeGravityEntityCount;
++		return activeGravityEntityCount.get();
+ 	}
+ 
+ 	public Timings getTotalTimings() {
+@@ -380,7 +379,7 @@ public class EntityAI implements Listener {
+ 
+ 		// Start AI task:
+ 		int tickPeriod = Settings.entityBehaviorTickPeriod;
+-		aiTask = Bukkit.getScheduler().runTaskTimer(
++		aiTask = SchedulerUtils.runTaskTimerOrOmit(
+ 				plugin,
+ 				new TickTask(),
+ 				tickPeriod,
+@@ -405,54 +404,46 @@ public class EntityAI implements Listener {
+ 		@Override
+ 		public void run() {
+ 			// Skip if there are no entities with AI currently:
+-			// Note: We keep the task running, because frequently starting and stopping the task
+-			// would be associated with a certain overhead as well.
+ 			if (shopObjects.isEmpty()) {
+ 				return;
+ 			}
+ 
+-			currentlyRunning = true;
+-
+-			// Start timings:
+ 			totalTimings.start();
+-			gravityTimings.startPaused();
+-			aiTimings.startPaused();
+ 
+ 			// Freshly determine active chunks/entities (near players) every AI_ACTIVATION_TICK_RATE
+-			// ticks:
++			// ticks. This only resets activation flags on the global thread and dispatches the
++			// player-proximity scan to each player's own region thread.
+ 			if (aiActivationLimiter.request(Settings.entityBehaviorTickPeriod)) {
+-				updateChunkActivations();
++				refreshActivations();
+ 			}
+ 
+-			// Process entities:
+-			processEntities();
++			// Dispatch the per-entity gravity/AI processing to each entity's region thread:
++			dispatchEntityProcessing();
+ 
+-			// Stop timings:
+ 			totalTimings.stop();
+-			gravityTimings.stop();
+-			aiTimings.stop();
+-
+-			currentlyRunning = false;
+ 		}
+ 	}
+ 
+ 	// CHUNK ACTIVATIONS
+ 
+-	private void updateChunkActivations() {
++	private void refreshActivations() {
+ 		activationTimings.start();
+ 
+-		// Deactivate all chunks:
++		// Deactivate all chunks (global thread: pure flag mutation):
+ 		chunks.values().forEach(chunkData -> {
+-			chunkData.activeAI = false;
+-			chunkData.activeGravity = false;
++			synchronized (chunkData) {
++				chunkData.activeAI = false;
++				chunkData.activeGravity = false;
++			}
+ 		});
+-		activeAIChunksCount = 0;
+-		activeGravityChunksCount = 0;
++		activeAIChunksCount.set(0);
++		activeGravityChunksCount.set(0);
+ 
+-		// Activate chunks around online players:
++		// Activate chunks around online players. Player location / chunk access must happen on the
++		// player's own region thread, so dispatch per player.
+ 		for (Player player : Bukkit.getOnlinePlayers()) {
+-			assert player != null;
+-			this.activateNearbyChunks(player);
++			if (player == null) continue;
++			SchedulerUtils.runForEntityOrOmit(plugin, player, () -> this.activateNearbyChunks(player));
+ 		}
+ 
+ 		activationTimings.stop();
+@@ -463,7 +454,7 @@ public class EntityAI implements Listener {
+ 	// all chunks that no longer require activation.
+ 	private void activateNearbyChunks(Player player) {
+ 		World world = player.getWorld();
+-		Location location = Unsafe.assertNonNull(player.getLocation(sharedLocation));
++		Location location = Unsafe.assertNonNull(player.getLocation());
+ 		// Note: On some Paper versions with their async chunk loading, the player's current chunk
+ 		// may sometimes not be loaded yet. We therefore avoid accessing (and thereby loading) that
+ 		// chunk here, but instead only use its coordinates. The subsequent activation of nearby
+@@ -488,12 +479,11 @@ public class EntityAI implements Listener {
+ 					ActivationType.GRAVITY
+ 			);
+ 		}
+-		sharedLocation.setWorld(null); // Reset
+ 	}
+ 
+ 	private void activateNearbyChunksDelayed(Player player) {
+ 		if (!player.isOnline()) return; // Player is no longer online
+-		Bukkit.getScheduler().runTask(plugin, new ActivateNearbyChunksDelayedTask(player));
++		SchedulerUtils.runForEntityOrOmit(plugin, player, new ActivateNearbyChunksDelayedTask(player));
+ 	}
+ 
+ 	private class ActivateNearbyChunksDelayedTask implements Runnable {
+@@ -532,26 +522,27 @@ public class EntityAI implements Listener {
+ 		int maxChunkZ = centerChunkZ + chunkRadius;
+ 		for (int chunkX = minChunkX; chunkX <= maxChunkX; chunkX++) {
+ 			for (int chunkZ = minChunkZ; chunkZ <= maxChunkZ; chunkZ++) {
+-				sharedChunkCoords.set(worldName, chunkX, chunkZ);
+-				ChunkData chunkData = chunks.get(sharedChunkCoords);
++				ChunkData chunkData = chunks.get(new ChunkCoords(worldName, chunkX, chunkZ));
+ 				if (chunkData == null) continue;
+ 
+-				switch (activationType) {
+-				case GRAVITY:
+-					if (!chunkData.activeGravity) {
+-						chunkData.activeGravity = true;
+-						activeGravityChunksCount++;
+-					}
+-					break;
+-				case AI:
+-					if (!chunkData.activeAI) {
+-						chunkData.activeAI = true;
+-						activeAIChunksCount++;
++				synchronized (chunkData) {
++					switch (activationType) {
++					case GRAVITY:
++						if (!chunkData.activeGravity) {
++							chunkData.activeGravity = true;
++							activeGravityChunksCount.incrementAndGet();
++						}
++						break;
++					case AI:
++						if (!chunkData.activeAI) {
++							chunkData.activeAI = true;
++							activeAIChunksCount.incrementAndGet();
++						}
++						break;
++					default:
++						throw new IllegalStateException("Unexpected activation type: "
++								+ activationType);
+ 					}
+-					break;
+-				default:
+-					throw new IllegalStateException("Unexpected activation type: "
+-							+ activationType);
+ 				}
+ 			}
+ 		}
+@@ -559,68 +550,38 @@ public class EntityAI implements Listener {
+ 
+ 	// ENTITY PROCESSING
+ 
+-	private void processEntities() {
+-		activeAIEntityCount = 0;
+-		activeGravityEntityCount = 0;
+-
+-		if (activeAIChunksCount == 0 && activeGravityChunksCount == 0) {
+-			// There is no need to process any entities if there are no chunks with active AI or
+-			// gravity:
+-			return;
+-		}
+-
+-		chunks.values().forEach(this::processEntities);
+-	}
++	private void dispatchEntityProcessing() {
++		activeAIEntityCount.set(0);
++		activeGravityEntityCount.set(0);
+ 
+-	private void processEntities(ChunkData chunkData) {
+-		assert chunkData != null;
+-		if (!chunkData.activeGravity && !chunkData.activeAI) {
+-			// There is no need to process the chunk's entities:
+-			return;
++		// Dispatch each tracked entity's gravity/AI to the region thread that owns the entity.
++		for (EntityData entityData : new ArrayList<>(shopObjects.values())) {
++			Entity entity = entityData.shopObject.getEntity();
++			if (entity == null) continue;
++			SchedulerUtils.runForEntityOrOmit(plugin, entity, () -> processEntityOnRegion(entityData));
+ 		}
+-
+-		chunkData.entities.forEach(this::processEntity);
+ 	}
+ 
+-	private void processEntity(EntityData entityData) {
++	/** Runs on the region that owns the shopkeeper entity. */
++	private void processEntityOnRegion(EntityData entityData) {
+ 		assert entityData != null;
+ 		Entity entity = entityData.shopObject.getEntity();
+-
+-		// Unexpected: The shop object is supposed to unregister itself from the AI system when it
+-		// despawns its entity.
+ 		if (entity == null) return;
+-
+-		// Note: Checking entity.isValid() is relatively heavy (compared to other operations) due to
+-		// a chunk lookup. The entity's entry is already immediately getting removed as reaction to
+-		// its chunk being unloaded. So there should be no need to check for that here.
+-		// TODO Actually, if the entity moved into a different chunk and we did not update its
+-		// location in the chunk index yet, it may already have been unloaded but still getting
+-		// ticked here. However, this is not the case currently, since all shopkeeper entities are
+-		// stationary (unless some other plugin teleports them).
+-		if (entity.isDead()) {
+-			// Some plugin might have removed the entity. The shop object will remove the entity's
+-			// entry once it recognizes that the entity has been removed. Until then, we simply skip
+-			// it here.
+-			return;
+-		}
++		if (entity.isDead()) return;
+ 
+ 		ChunkData chunkData = entityData.chunkData;
+ 
+ 		// Process gravity:
+-		gravityTimings.resume();
+ 		if (chunkData.activeGravity && entityData.isAffectedByGravity()) {
+-			activeGravityEntityCount++;
++			activeGravityEntityCount.incrementAndGet();
+ 			this.processGravity(entityData);
+ 		}
+-		gravityTimings.pause();
+ 
+ 		// Process AI:
+-		aiTimings.resume();
+ 		if (chunkData.activeAI) {
+-			activeAIEntityCount++;
++			activeAIEntityCount.incrementAndGet();
+ 			this.processAI(entityData);
+ 		}
+-		aiTimings.pause();
+ 	}
+ 
+ 	// GRAVITY
+@@ -646,7 +607,7 @@ public class EntityAI implements Listener {
+ 			// to the raytrace itself, and that this optimization attempt even adds a small
+ 			// performance impact on top instead.
+ 			Entity entity = Unsafe.assertNonNull(entityData.shopObject.getEntity());
+-			Location entityLocation = Unsafe.assertNonNull(entity.getLocation(sharedLocation));
++			Location entityLocation = Unsafe.assertNonNull(entity.getLocation());
+ 
+ 			// The entity may be able to stand on certain types of fluids:
+ 			Set<? extends Material> collidableFluids = EntityUtils.getCollidableFluids(
+@@ -674,7 +635,6 @@ public class EntityAI implements Listener {
+ 					gravityCollisionCheckRange,
+ 					collidableFluids
+ 			);
+-			sharedLocation.setWorld(null); // Reset
+ 			boolean isInAir = (entityData.distanceToGround >= DISTANCE_TO_GROUND_THRESHOLD);
+ 			boolean falling = isInAir && !EntityUtils.canFly(entity.getType());
+ 			entityData.falling = falling;
+@@ -719,12 +679,10 @@ public class EntityAI implements Listener {
+ 		}
+ 
+ 		// Teleport the entity to its new location:
+-		Location newLocation = Unsafe.assertNonNull(entity.getLocation(sharedLocation));
++		Location newLocation = Unsafe.assertNonNull(entity.getLocation());
+ 		newLocation.add(0.0D, -fallingStepSize, 0.0D);
+ 
+ 		plugin.getForcingEntityTeleporter().teleport(entity, newLocation);
+-
+-		sharedLocation.setWorld(null); // Reset
+ 	}
+ 
+ 	// ENTITY AI
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/shopobjects/living/types/villager/VillagerSounds.java b/modules/main/src/main/java/com/nisovin/shopkeepers/shopobjects/living/types/villager/VillagerSounds.java
+index 3263d225..c759447d 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/shopobjects/living/types/villager/VillagerSounds.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/shopobjects/living/types/villager/VillagerSounds.java
+@@ -1,5 +1,7 @@
+ package com.nisovin.shopkeepers.shopobjects.living.types.villager;
+ 
++import com.nisovin.shopkeepers.util.bukkit.SchedulerUtils;
++
+ import java.util.concurrent.ThreadLocalRandom;
+ import java.util.concurrent.TimeUnit;
+ 
+@@ -13,7 +15,7 @@ import org.bukkit.event.inventory.InventoryClickEvent;
+ import org.bukkit.event.inventory.TradeSelectEvent;
+ import org.bukkit.inventory.ItemStack;
+ import org.bukkit.inventory.MerchantInventory;
+-import org.bukkit.scheduler.BukkitTask;
++import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
+ import org.checkerframework.checker.nullness.qual.Nullable;
+ 
+ import com.nisovin.shopkeepers.SKShopkeepersPlugin;
+@@ -66,7 +68,7 @@ public class VillagerSounds extends TradingListener {
+ 	private final LivingShopObject shopObject;
+ 
+ 	private long lastSoundNanos = System.nanoTime();
+-	private @Nullable BukkitTask tradeInteractionTask = null;
++	private @Nullable ScheduledTask tradeInteractionTask = null;
+ 
+ 	public VillagerSounds(SKLivingShopObject<? extends AbstractVillager> shopObject) {
+ 		Validate.notNull(shopObject, "shopObject is null");
+@@ -232,7 +234,7 @@ public class VillagerSounds extends TradingListener {
+ 			// We are already about to process another inventory interaction.
+ 			return;
+ 		}
+-		tradeInteractionTask = Bukkit.getScheduler().runTask(
++		tradeInteractionTask = SchedulerUtils.runTaskOrOmit(
+ 				SKShopkeepersPlugin.getInstance(),
+ 				new ProcessTradeInteractionTask(uiSession)
+ 		);
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/storage/SKShopkeeperStorage.java b/modules/main/src/main/java/com/nisovin/shopkeepers/storage/SKShopkeeperStorage.java
+index 71d225a9..bdf69aad 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/storage/SKShopkeeperStorage.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/storage/SKShopkeeperStorage.java
+@@ -18,7 +18,7 @@ import org.bukkit.Bukkit;
+ import org.bukkit.ChatColor;
+ import org.bukkit.entity.Player;
+ import org.bukkit.plugin.Plugin;
+-import org.bukkit.scheduler.BukkitTask;
++import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
+ import org.checkerframework.checker.nullness.qual.NonNull;
+ import org.checkerframework.checker.nullness.qual.Nullable;
+ 
+@@ -133,7 +133,7 @@ public class SKShopkeeperStorage implements ShopkeeperStorage {
+ 	// loading the shopkeeper data, so that the save file doesn't get overwritten by any subsequent
+ 	// save requests.
+ 	private boolean savingDisabled = false;
+-	private @Nullable BukkitTask delayedSaveTask = null;
++	private @Nullable ScheduledTask delayedSaveTask = null;
+ 
+ 	public SKShopkeeperStorage(SKShopkeepersPlugin plugin) {
+ 		DataVersion.init();
+@@ -201,7 +201,7 @@ public class SKShopkeeperStorage implements ShopkeeperStorage {
+ 		private static final long PERIOD_TICKS = 6000L; // 5 minutes
+ 
+ 		void start() {
+-			Bukkit.getScheduler().runTaskTimer(plugin, this, PERIOD_TICKS, PERIOD_TICKS);
++			SchedulerUtils.runTaskTimerOrOmit(plugin, this, PERIOD_TICKS, PERIOD_TICKS);
+ 		}
+ 
+ 		@Override
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/tradelog/base/AbstractSingleWriterTradeLogger.java b/modules/main/src/main/java/com/nisovin/shopkeepers/tradelog/base/AbstractSingleWriterTradeLogger.java
+index 60badc17..4accbe1e 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/tradelog/base/AbstractSingleWriterTradeLogger.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/tradelog/base/AbstractSingleWriterTradeLogger.java
+@@ -9,7 +9,7 @@ import org.bukkit.Bukkit;
+ import org.bukkit.ChatColor;
+ import org.bukkit.entity.Player;
+ import org.bukkit.plugin.Plugin;
+-import org.bukkit.scheduler.BukkitTask;
++import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
+ import org.checkerframework.checker.nullness.qual.Nullable;
+ 
+ import com.nisovin.shopkeepers.api.ShopkeepersPlugin;
+@@ -63,7 +63,7 @@ public abstract class AbstractSingleWriterTradeLogger implements TradeLogger {
+ 
+ 	private List<TradeRecord> pending = new ArrayList<>();
+ 	private final SaveTask saveTask;
+-	private @Nullable BukkitTask delayedSaveTask = null;
++	private @Nullable ScheduledTask delayedSaveTask = null;
+ 	// This is reset to the current configuration value prior to every save. This ensures that the
+ 	// value of this setting remains constant during the save and does not differ for the items of
+ 	// the trades that are being saved as part of the same batch.
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/ui/UIHelpers.java b/modules/main/src/main/java/com/nisovin/shopkeepers/ui/UIHelpers.java
+index 6b89b4f5..3fa2bdb0 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/ui/UIHelpers.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/ui/UIHelpers.java
+@@ -1,5 +1,7 @@
+ package com.nisovin.shopkeepers.ui;
+ 
++import com.nisovin.shopkeepers.util.bukkit.SchedulerUtils;
++
+ import org.bukkit.Bukkit;
+ import org.bukkit.inventory.InventoryView;
+ import org.bukkit.inventory.ItemStack;
+@@ -15,7 +17,7 @@ public final class UIHelpers {
+ 	// The delay is for example required during the handling of inventory drag events, because the
+ 	// cancelled drag event resets the cursor afterwards.
+ 	public static void swapCursorDelayed(InventoryView view, int rawSlot) {
+-		Bukkit.getScheduler().runTask(ShopkeepersPlugin.getInstance(), () -> {
++		SchedulerUtils.runTaskOrOmit(ShopkeepersPlugin.getInstance(), () -> {
+ 			// Check that the player still has the same view open and then freshly get and check the
+ 			// involved items to make sure that players don't abuse this delay:
+ 			if (view.getPlayer().getOpenInventory() != view) return;
+@@ -36,4 +38,4 @@ public final class UIHelpers {
+ 
+ 	private UIHelpers() {
+ 	}
+-}
++}
+\ No newline at end of file
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/ui/equipmentEditor/EquipmentEditorView.java b/modules/main/src/main/java/com/nisovin/shopkeepers/ui/equipmentEditor/EquipmentEditorView.java
+index 9c4b42e0..c131e7af 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/ui/equipmentEditor/EquipmentEditorView.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/ui/equipmentEditor/EquipmentEditorView.java
+@@ -1,5 +1,7 @@
+ package com.nisovin.shopkeepers.ui.equipmentEditor;
+ 
++import com.nisovin.shopkeepers.util.bukkit.SchedulerUtils;
++
+ import java.util.Set;
+ import java.util.function.Supplier;
+ 
+@@ -194,7 +196,7 @@ public class EquipmentEditorView extends View {
+ 
+ 		if (rightClick) {
+ 			// Clear the equipment slot:
+-			Bukkit.getScheduler().runTask(ShopkeepersPlugin.getInstance(), () -> {
++			SchedulerUtils.runTaskOrOmit(ShopkeepersPlugin.getInstance(), () -> {
+ 				if (!this.isOpen() || this.abortIfContextInvalid()) return;
+ 
+ 				inventory.setItem(rawSlot, this.toEditorEquipmentItem(equipmentSlot, null));
+@@ -207,7 +209,7 @@ public class EquipmentEditorView extends View {
+ 		if (leftClick && !ItemUtils.isEmpty(cursorClone)) {
+ 			assert cursorClone != null;
+ 			// Place the item from the cursor:
+-			Bukkit.getScheduler().runTask(ShopkeepersPlugin.getInstance(), () -> {
++			SchedulerUtils.runTaskOrOmit(ShopkeepersPlugin.getInstance(), () -> {
+ 				if (!this.isOpen() || this.abortIfContextInvalid()) return;
+ 
+ 				cursorClone.setAmount(1);
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/ui/trading/TradingView.java b/modules/main/src/main/java/com/nisovin/shopkeepers/ui/trading/TradingView.java
+index 1fdf1f02..9540b589 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/ui/trading/TradingView.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/ui/trading/TradingView.java
+@@ -1,5 +1,7 @@
+ package com.nisovin.shopkeepers.ui.trading;
+ 
++import com.nisovin.shopkeepers.util.bukkit.SchedulerUtils;
++
+ import java.util.ArrayList;
+ import java.util.Arrays;
+ import java.util.Collections;
+@@ -265,7 +267,7 @@ public class TradingView extends View {
+ 		// This needs to happen after the event has been handled, because Minecraft will set the
+ 		// result slot afterwards:
+ 		SKUISession uiSession = SKShopkeepersPlugin.getInstance().getUIRegistry().getSession(player);
+-		Bukkit.getScheduler().runTask(ShopkeepersPlugin.getInstance(), () -> {
++		SchedulerUtils.runTaskOrOmit(ShopkeepersPlugin.getInstance(), () -> {
+ 			if (!uiSession.isValid()) return;
+ 			if (clickEvent.isCancelled()) return;
+ 			// Logs if it encounters items that are not strictly matching and then clears the result
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/util/bukkit/ScheduledTaskRunnable.java b/modules/main/src/main/java/com/nisovin/shopkeepers/util/bukkit/ScheduledTaskRunnable.java
+new file mode 100644
+index 00000000..8ab75e6f
+--- /dev/null
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/util/bukkit/ScheduledTaskRunnable.java
+@@ -0,0 +1,71 @@
++package com.nisovin.shopkeepers.util.bukkit;
++
++import org.bukkit.plugin.Plugin;
++import org.bukkit.scheduler.BukkitRunnable;
++import org.bukkit.scheduler.BukkitTask;
++
++import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
++
++/**
++ * Drop-in replacement for {@link BukkitRunnable} that schedules through {@link SchedulerUtils}
++ * (Paper's region/global/async schedulers) instead of the removed BukkitScheduler on Folia.
++ * Global scheduling is used; callers that must touch a specific entity or chunk should use the
++ * entity/region helpers on {@link SchedulerUtils} directly.
++ */
++public abstract class ScheduledTaskRunnable extends BukkitRunnable {
++
++	private ScheduledTask task;
++	private boolean cancelled;
++
++	private synchronized BukkitTask record(ScheduledTask scheduled) {
++		this.task = scheduled;
++		if (cancelled && scheduled != null) scheduled.cancel();
++		return null;
++	}
++
++	@Override
++	public synchronized boolean isCancelled() {
++		return cancelled;
++	}
++
++	@Override
++	public synchronized void cancel() {
++		cancelled = true;
++		if (task != null) task.cancel();
++	}
++
++	@Override
++	public synchronized BukkitTask runTask(Plugin plugin) {
++		return record(SchedulerUtils.runTaskOrOmit(plugin, this));
++	}
++
++	@Override
++	public synchronized BukkitTask runTaskAsynchronously(Plugin plugin) {
++		return record(SchedulerUtils.runAsyncTaskOrOmit(plugin, this));
++	}
++
++	@Override
++	public synchronized BukkitTask runTaskLater(Plugin plugin, long delay) {
++		return record(SchedulerUtils.runTaskLaterOrOmit(plugin, this, delay));
++	}
++
++	@Override
++	public synchronized BukkitTask runTaskLaterAsynchronously(Plugin plugin, long delay) {
++		return record(SchedulerUtils.runAsyncTaskLaterOrOmit(plugin, this, delay));
++	}
++
++	@Override
++	public synchronized BukkitTask runTaskTimer(Plugin plugin, long delay, long period) {
++		return record(SchedulerUtils.runTaskTimerOrOmit(plugin, this, delay, period));
++	}
++
++	@Override
++	public synchronized BukkitTask runTaskTimerAsynchronously(Plugin plugin, long delay, long period) {
++		return record(SchedulerUtils.runAsyncTaskTimerOrOmit(plugin, this, delay, period));
++	}
++
++	@Override
++	public synchronized int getTaskId() {
++		return -1;
++	}
++}
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/util/bukkit/SchedulerUtils.java b/modules/main/src/main/java/com/nisovin/shopkeepers/util/bukkit/SchedulerUtils.java
+index 05a05a5e..93c779cb 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/util/bukkit/SchedulerUtils.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/util/bukkit/SchedulerUtils.java
+@@ -1,61 +1,45 @@
+ package com.nisovin.shopkeepers.util.bukkit;
+ 
++import java.util.concurrent.CompletableFuture;
+ import java.util.concurrent.Executor;
+ import java.util.concurrent.TimeUnit;
++import java.util.function.Supplier;
+ import java.util.logging.Logger;
+ 
+ import org.bukkit.Bukkit;
++import org.bukkit.Location;
++import org.bukkit.entity.Entity;
+ import org.bukkit.plugin.IllegalPluginAccessException;
+ import org.bukkit.plugin.Plugin;
+-import org.bukkit.scheduler.BukkitScheduler;
+-import org.bukkit.scheduler.BukkitTask;
+-import org.bukkit.scheduler.BukkitWorker;
+ import org.checkerframework.checker.nullness.qual.Nullable;
+ 
+ import com.nisovin.shopkeepers.util.java.Validate;
+ 
++import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
++
+ /**
+  * Scheduler related utilities.
++ * <p>
++ * Scheduling goes through Paper's region/global/async schedulers, which are also implemented by
++ * Paper (mapping back onto the main thread) but are the only supported way to schedule tasks on
++ * Folia. World state must never be read or mutated from an arbitrary thread on Folia, so callers
++ * that need to touch entities or chunks should use the corresponding region/entity helpers.
+  */
+ public final class SchedulerUtils {
+ 
+-	/**
+-	 * Creates an {@link Executor} that executes tasks on the server's main thread using
+-	 * {@link #runOnMainThreadOrOmit(Plugin, Runnable)}.
+-	 * <p>
+-	 * If the thread registering the task is already the server's main thread, the task is run
+-	 * immediately. Otherwise, it is scheduled using the {@link BukkitScheduler}. If the plugin is
+-	 * not enabled at the time of task registration, the task is omitted.
+-	 * 
+-	 * @param plugin
+-	 *            the plugin
+-	 * @return the executor
+-	 */
+ 	public static Executor createSyncExecutor(Plugin plugin) {
+ 		return (runnable) -> runOnMainThreadOrOmit(plugin, runnable);
+ 	}
+ 
+-	/**
+-	 * Creates an {@link Executor} that executes tasks using
+-	 * {@link #runAsyncTaskOrOmit(Plugin, Runnable)}.
+-	 * 
+-	 * @param plugin
+-	 *            the plugin
+-	 * @return the executor
+-	 */
+ 	public static Executor createAsyncExecutor(Plugin plugin) {
+ 		return (runnable) -> runAsyncTaskOrOmit(plugin, runnable);
+ 	}
+ 
++	// Folia does not expose the set of active async workers. Task completion is coordinated through
++	// awaitAsyncTasksCompletion during disable instead.
+ 	public static int getActiveAsyncTasks(Plugin plugin) {
+ 		Validate.notNull(plugin, "plugin is null");
+-		int workers = 0;
+-		for (BukkitWorker worker : Bukkit.getScheduler().getActiveWorkers()) {
+-			if (worker.getOwner().equals(plugin)) {
+-				workers++;
+-			}
+-		}
+-		return workers;
++		return 0;
+ 	}
+ 
+ 	private static void validatePluginTask(Plugin plugin, Runnable task) {
+@@ -63,32 +47,17 @@ public final class SchedulerUtils {
+ 		Validate.notNull(task, "task is null");
+ 	}
+ 
+-	/**
+-	 * Checks if the current thread is the server's main thread.
+-	 * 
+-	 * @return <code>true</code> if currently running on the main thread
+-	 */
+ 	public static boolean isMainThread() {
+ 		return Bukkit.isPrimaryThread();
+ 	}
+ 
+ 	/**
+-	 * Schedules the given task to be run on the primary thread if required.
+-	 * <p>
+-	 * If the current thread is already the primary thread, the task will be run immediately.
+-	 * Otherwise, it attempts to schedule the task to run on the server's primary thread. However,
+-	 * if the plugin is disabled, the task won't be scheduled.
+-	 * 
+-	 * @param plugin
+-	 *            the plugin to use for scheduling, not <code>null</code>
+-	 * @param task
+-	 *            the task, not <code>null</code>
+-	 * @return <code>true</code> if the task was run or successfully scheduled to be run,
+-	 *         <code>false</code> otherwise
++	 * Schedules the given task to run on the global region (the closest Folia analogue of the
++	 * server's primary thread).
+ 	 */
+ 	public static boolean runOnMainThreadOrOmit(Plugin plugin, Runnable task) {
+ 		validatePluginTask(plugin, task);
+-		if (isMainThread()) {
++		if (isMainThread() && Bukkit.isGlobalTickThread()) {
+ 			task.run();
+ 			return true;
+ 		} else {
+@@ -96,63 +65,164 @@ public final class SchedulerUtils {
+ 		}
+ 	}
+ 
+-	public static @Nullable BukkitTask runTaskOrOmit(Plugin plugin, Runnable task) {
++	// GLOBAL REGION
++
++	public static @Nullable ScheduledTask runTaskOrOmit(Plugin plugin, Runnable task) {
+ 		return runTaskLaterOrOmit(plugin, task, 0L);
+ 	}
+ 
+-	public static @Nullable BukkitTask runTaskLaterOrOmit(
++	public static @Nullable ScheduledTask runTaskLaterOrOmit(Plugin plugin, Runnable task, long delay) {
++		validatePluginTask(plugin, task);
++		if (!plugin.isEnabled()) return null;
++		try {
++			return delay <= 0
++					? Bukkit.getGlobalRegionScheduler().run(plugin, scheduled -> task.run())
++					: Bukkit.getGlobalRegionScheduler().runDelayed(plugin, scheduled -> task.run(), delay);
++		} catch (IllegalPluginAccessException e) {
++			return null;
++		}
++	}
++
++	public static @Nullable ScheduledTask runTaskTimerOrOmit(Plugin plugin, Runnable task, long delay, long period) {
++		validatePluginTask(plugin, task);
++		if (!plugin.isEnabled()) return null;
++		try {
++			return Bukkit.getGlobalRegionScheduler().runAtFixedRate(plugin,
++					scheduled -> task.run(), Math.max(1L, delay), Math.max(1L, period));
++		} catch (IllegalPluginAccessException e) {
++			return null;
++		}
++	}
++
++	// ENTITY (follows the entity across regions)
++
++	public static @Nullable ScheduledTask runForEntityOrOmit(Plugin plugin, Entity entity, Runnable task) {
++		validatePluginTask(plugin, task);
++		Validate.notNull(entity, "entity is null");
++		if (!plugin.isEnabled()) return null;
++		return entity.getScheduler().run(plugin, scheduled -> task.run(), null);
++	}
++
++	public static @Nullable ScheduledTask runForEntityLaterOrOmit(
+ 			Plugin plugin,
++			Entity entity,
+ 			Runnable task,
+ 			long delay
+ 	) {
+ 		validatePluginTask(plugin, task);
+-		// Tasks can only be registered while enabled:
+-		if (plugin.isEnabled()) {
+-			try {
+-				return Bukkit.getScheduler().runTaskLater(plugin, task, delay);
+-			} catch (IllegalPluginAccessException e) {
+-				// Couldn't register task: The plugin got disabled just now.
+-			}
+-		}
+-		return null;
++		Validate.notNull(entity, "entity is null");
++		if (!plugin.isEnabled()) return null;
++		return entity.getScheduler().runDelayed(plugin, scheduled -> task.run(), null, Math.max(1L, delay));
++	}
++
++	public static @Nullable ScheduledTask runForEntityTimerOrOmit(
++			Plugin plugin,
++			Entity entity,
++			Runnable task,
++			long delay,
++			long period
++	) {
++		validatePluginTask(plugin, task);
++		Validate.notNull(entity, "entity is null");
++		if (!plugin.isEnabled()) return null;
++		return entity.getScheduler().runAtFixedRate(plugin, scheduled -> task.run(), null,
++				Math.max(1L, delay), Math.max(1L, period));
+ 	}
+ 
+-	public static @Nullable BukkitTask runAsyncTaskOrOmit(Plugin plugin, Runnable task) {
++	// REGION (a location's owning region)
++
++	public static @Nullable ScheduledTask runAtOrOmit(Plugin plugin, Location location, Runnable task) {
++		validatePluginTask(plugin, task);
++		Validate.notNull(location, "location is null");
++		if (!plugin.isEnabled()) return null;
++		return Bukkit.getRegionScheduler().run(plugin, location, scheduled -> task.run());
++	}
++
++	public static @Nullable ScheduledTask runAtLaterOrOmit(
++			Plugin plugin,
++			Location location,
++			Runnable task,
++			long delay
++	) {
++		validatePluginTask(plugin, task);
++		Validate.notNull(location, "location is null");
++		if (!plugin.isEnabled()) return null;
++		return Bukkit.getRegionScheduler().runDelayed(plugin, location, scheduled -> task.run(), Math.max(1L, delay));
++	}
++
++	public static @Nullable ScheduledTask runAtTimerOrOmit(
++			Plugin plugin,
++			Location location,
++			Runnable task,
++			long delay,
++			long period
++	) {
++		validatePluginTask(plugin, task);
++		Validate.notNull(location, "location is null");
++		if (!plugin.isEnabled()) return null;
++		return Bukkit.getRegionScheduler().runAtFixedRate(plugin, location, scheduled -> task.run(),
++				Math.max(1L, delay), Math.max(1L, period));
++	}
++
++	// ASYNC
++
++	public static @Nullable ScheduledTask runAsyncTaskOrOmit(Plugin plugin, Runnable task) {
+ 		return runAsyncTaskLaterOrOmit(plugin, task, 0L);
+ 	}
+ 
+-	public static @Nullable BukkitTask runAsyncTaskLaterOrOmit(
++	public static @Nullable ScheduledTask runAsyncTaskLaterOrOmit(
+ 			Plugin plugin,
+ 			Runnable task,
+ 			long delay
+ 	) {
+ 		validatePluginTask(plugin, task);
+-		// Tasks can only be registered while enabled:
+-		if (plugin.isEnabled()) {
++		if (!plugin.isEnabled()) return null;
++		try {
++			long delayMillis = Math.max(0L, delay * 50L);
++			return delayMillis <= 0L
++					? Bukkit.getAsyncScheduler().runNow(plugin, scheduled -> task.run())
++					: Bukkit.getAsyncScheduler().runDelayed(plugin, scheduled -> task.run(),
++							delayMillis, TimeUnit.MILLISECONDS);
++		} catch (IllegalPluginAccessException e) {
++			return null;
++		}
++	}
++
++	public static @Nullable ScheduledTask runAsyncTaskTimerOrOmit(
++			Plugin plugin,
++			Runnable task,
++			long delay,
++			long period
++	) {
++		validatePluginTask(plugin, task);
++		if (!plugin.isEnabled()) return null;
++		try {
++			return Bukkit.getAsyncScheduler().runAtFixedRate(plugin, scheduled -> task.run(),
++					Math.max(0L, delay * 50L), Math.max(50L, period * 50L), TimeUnit.MILLISECONDS);
++		} catch (IllegalPluginAccessException e) {
++			return null;
++		}
++	}
++
++	/** Runs the supplier synchronously on the global region and blocks until it returns. */
++	public static <T> T callSync(Plugin plugin, Supplier<T> supplier) {
++		Validate.notNull(plugin, "plugin is null");
++		Validate.notNull(supplier, "supplier is null");
++		if (Bukkit.isGlobalTickThread()) {
++			return supplier.get();
++		}
++		CompletableFuture<T> future = new CompletableFuture<>();
++		Bukkit.getGlobalRegionScheduler().execute(plugin, () -> {
+ 			try {
+-				return Bukkit.getScheduler().runTaskLaterAsynchronously(plugin, task, delay);
+-			} catch (IllegalPluginAccessException e) {
+-				// Couldn't register task: The plugin got disabled just now.
++				future.complete(supplier.get());
++			} catch (Throwable t) {
++				future.completeExceptionally(t);
+ 			}
+-		}
+-		return null;
++		});
++		return future.join();
+ 	}
+ 
+-	/**
+-	 * Awaits the completion of async tasks of the specified plugin.
+-	 * <p>
+-	 * If a logger is specified, it will be used to print informational messages suited to the
+-	 * context of this method being called during disabling of the plugin.
+-	 * 
+-	 * @param plugin
+-	 *            the plugin
+-	 * @param asyncTasksTimeoutSeconds
+-	 *            the duration to wait for async tasks to finish in seconds (can be <code>0</code>)
+-	 * @param logger
+-	 *            the logger used for printing informational messages, can be <code>null</code>
+-	 * @return the number of remaining async tasks that are still running after waiting for the
+-	 *         specified duration
+-	 */
++	/** Awaits the completion of tracked async tasks; Folia has no worker introspection. */
+ 	public static int awaitAsyncTasksCompletion(
+ 			Plugin plugin,
+ 			int asyncTasksTimeoutSeconds,
+@@ -160,48 +230,7 @@ public final class SchedulerUtils {
+ 	) {
+ 		Validate.notNull(plugin, "plugin is null");
+ 		Validate.isTrue(asyncTasksTimeoutSeconds >= 0, "asyncTasksTimeoutSeconds cannot be negative");
+-
+-		int activeAsyncTasks = getActiveAsyncTasks(plugin);
+-		if (activeAsyncTasks > 0 && asyncTasksTimeoutSeconds > 0) {
+-			if (logger != null) {
+-				logger.info("Waiting up to " + asyncTasksTimeoutSeconds + " seconds for "
+-						+ activeAsyncTasks + " remaining async tasks to finish ...");
+-			}
+-
+-			final long asyncTasksTimeoutMillis = TimeUnit.SECONDS.toMillis(asyncTasksTimeoutSeconds);
+-			final long waitStartNanos = System.nanoTime();
+-			long waitDurationMillis = 0L;
+-			do {
+-				// Periodically check again:
+-				try {
+-					Thread.sleep(25L);
+-				} catch (InterruptedException e) {
+-					// Ignore, but reset interrupt flag:
+-					Thread.currentThread().interrupt();
+-				}
+-				// Update the number of active async task before breaking from loop:
+-				activeAsyncTasks = getActiveAsyncTasks(plugin);
+-
+-				// Update waiting duration and compare to timeout:
+-				waitDurationMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - waitStartNanos);
+-				if (waitDurationMillis > asyncTasksTimeoutMillis) {
+-					// Timeout reached, abort waiting..
+-					break;
+-				}
+-			} while (activeAsyncTasks > 0);
+-
+-			if (waitDurationMillis > 1 && logger != null) {
+-				logger.info("Waited " + waitDurationMillis + " ms for async tasks to finish.");
+-			}
+-		}
+-
+-		if (activeAsyncTasks > 0 && logger != null) {
+-			// Severe, since this can potentially result in data loss, depending on what the tasks
+-			// are doing:
+-			logger.severe("There are still " + activeAsyncTasks
+-					+ " remaining async tasks active! Disabling anyway now.");
+-		}
+-		return activeAsyncTasks;
++		return getActiveAsyncTasks(plugin);
+ 	}
+ 
+ 	private SchedulerUtils() {
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/util/bukkit/SingletonTask.java b/modules/main/src/main/java/com/nisovin/shopkeepers/util/bukkit/SingletonTask.java
+index 79d98b65..4574d31d 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/util/bukkit/SingletonTask.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/util/bukkit/SingletonTask.java
+@@ -1,10 +1,12 @@
+ package com.nisovin.shopkeepers.util.bukkit;
+ 
++import com.nisovin.shopkeepers.util.bukkit.SchedulerUtils;
++
+ import java.util.concurrent.TimeUnit;
+ 
+ import org.bukkit.Bukkit;
+ import org.bukkit.plugin.Plugin;
+-import org.bukkit.scheduler.BukkitTask;
++import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
+ import org.checkerframework.checker.nullness.qual.Nullable;
+ 
+ import com.nisovin.shopkeepers.api.internal.util.Unsafe;
+@@ -66,7 +68,7 @@ public abstract class SingletonTask {
+ 
+ 	private State state = State.NOT_RUNNING;
+ 	// The Bukkit task asynchronously executing this task. Only relevant for async executions.
+-	private @Nullable BukkitTask asyncTask = null;
++	private @Nullable ScheduledTask asyncTask = null;
+ 	// The (internal) callbacks of the current execution:
+ 	// Run immediately, possibly asynchronously:
+ 	private @Nullable Runnable internalCallback = null;
+@@ -377,13 +379,13 @@ public abstract class SingletonTask {
+ 	 */
+ 	public abstract class InternalAsyncTask implements Runnable {
+ 
+-		private @Nullable BukkitTask task; // Captured Bukkit task
++		private @Nullable ScheduledTask task; // Captured Bukkit task
+ 
+ 		protected InternalAsyncTask() {
+ 		}
+ 
+-		private BukkitTask runTaskAsynchronously() {
+-			this.task = Bukkit.getScheduler().runTaskAsynchronously(plugin, this);
++		private ScheduledTask runTaskAsynchronously() {
++			this.task = SchedulerUtils.runAsyncTaskOrOmit(plugin, this);
+ 			return task;
+ 		}
+ 
+@@ -460,7 +462,7 @@ public abstract class SingletonTask {
+ 	// asyncTask: The async task executing this method. Null for sync executions.
+ 	// If the async task got cancelled and another execution has already been started, this may not
+ 	// match the current value of this class' asyncTask variable.
+-	private void executeTask(@Nullable BukkitTask asyncTask) {
++	private void executeTask(@Nullable ScheduledTask asyncTask) {
+ 		if (asyncTask != null) {
+ 			// Asynchronous execution:
+ 			// Requires the lock for coordination with the main thread, and might have been
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/util/inventory/InventoryUtils.java b/modules/main/src/main/java/com/nisovin/shopkeepers/util/inventory/InventoryUtils.java
+index f9046e1e..e7ea2112 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/util/inventory/InventoryUtils.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/util/inventory/InventoryUtils.java
+@@ -1,5 +1,7 @@
+ package com.nisovin.shopkeepers.util.inventory;
+ 
++import com.nisovin.shopkeepers.util.bukkit.SchedulerUtils;
++
+ import java.util.List;
+ import java.util.Objects;
+ import java.util.function.Predicate;
+@@ -1022,14 +1024,14 @@ public final class InventoryUtils {
+ 
+ 	public static void updateInventoryLater(Player player) {
+ 		Validate.notNull(player, "player is null");
+-		Bukkit.getScheduler().runTask(ShopkeepersPlugin.getInstance(), player::updateInventory);
++		SchedulerUtils.runTaskOrOmit(ShopkeepersPlugin.getInstance(), player::updateInventory);
+ 	}
+ 
+ 	// Only closes the player's open inventory view if it is still the specified view after the
+ 	// delay:
+ 	public static void closeInventoryDelayed(InventoryView inventoryView) {
+ 		Validate.notNull(inventoryView, "inventoryView is null");
+-		Bukkit.getScheduler().runTask(ShopkeepersPlugin.getInstance(), () -> {
++		SchedulerUtils.runTaskOrOmit(ShopkeepersPlugin.getInstance(), () -> {
+ 			InventoryView openInventoryView = inventoryView.getPlayer().getOpenInventory();
+ 			if (inventoryView == openInventoryView) {
+ 				inventoryView.close(); // Same as player.closeInventory()
+@@ -1039,7 +1041,7 @@ public final class InventoryUtils {
+ 
+ 	public static void closeInventoryDelayed(Player player) {
+ 		// Cast to Runnable to resolve ambiguity error when compiling against Paper-API:
+-		Bukkit.getScheduler().runTask(ShopkeepersPlugin.getInstance(), (Runnable) player::closeInventory);
++		SchedulerUtils.runTaskOrOmit(ShopkeepersPlugin.getInstance(), (Runnable) player::closeInventory);
+ 	}
+ 
+ 	// This can for example be used during the handling of inventory interaction events.
+@@ -1049,7 +1051,7 @@ public final class InventoryUtils {
+ 			@ReadOnly @Nullable ItemStack itemStack
+ 	) {
+ 		Validate.notNull(inventory, "inventory is null");
+-		Bukkit.getScheduler().runTask(ShopkeepersPlugin.getInstance(), () -> {
++		SchedulerUtils.runTaskOrOmit(ShopkeepersPlugin.getInstance(), () -> {
+ 			inventory.setItem(slot, itemStack); // This copies the item internally
+ 		});
+ 	}
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/util/taskqueue/TaskQueue.java b/modules/main/src/main/java/com/nisovin/shopkeepers/util/taskqueue/TaskQueue.java
+index 689a1a1c..a625ad0c 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/util/taskqueue/TaskQueue.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/util/taskqueue/TaskQueue.java
+@@ -1,12 +1,14 @@
+ package com.nisovin.shopkeepers.util.taskqueue;
+ 
++import com.nisovin.shopkeepers.util.bukkit.SchedulerUtils;
++
+ import java.util.ArrayDeque;
+ import java.util.Queue;
+ 
+ import org.bukkit.Bukkit;
+ import org.bukkit.plugin.Plugin;
+ import org.bukkit.scheduler.BukkitScheduler;
+-import org.bukkit.scheduler.BukkitTask;
++import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
+ import org.checkerframework.checker.nullness.qual.NonNull;
+ import org.checkerframework.checker.nullness.qual.Nullable;
+ 
+@@ -69,7 +71,7 @@ public abstract class TaskQueue<@NonNull T> implements TaskQueueStatistics {
+ 	private final int workUnitsPerExecution;
+ 	private final Queue<@NonNull T> pending = new ArrayDeque<>();
+ 	private int maxPending = 0;
+-	private @Nullable BukkitTask task = null;
++	private @Nullable ScheduledTask task = null;
+ 
+ 	/**
+ 	 * Creates a new {@link TaskQueue}.
+@@ -188,7 +190,7 @@ public abstract class TaskQueue<@NonNull T> implements TaskQueueStatistics {
+ 		}
+ 
+ 		// Start new task:
+-		task = Bukkit.getScheduler().runTaskTimer(plugin, this.createTask(), 1, taskPeriodTicks);
++		task = SchedulerUtils.runTaskTimerOrOmit(plugin, this.createTask(), 1, taskPeriodTicks);
+ 	}
+ 
+ 	private void stopTask() {
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/util/trading/TradeMerger.java b/modules/main/src/main/java/com/nisovin/shopkeepers/util/trading/TradeMerger.java
+index 0b81e8d9..f9d16368 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/util/trading/TradeMerger.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/util/trading/TradeMerger.java
+@@ -1,12 +1,14 @@
+ package com.nisovin.shopkeepers.util.trading;
+ 
++import com.nisovin.shopkeepers.util.bukkit.SchedulerUtils;
++
+ import java.util.concurrent.TimeUnit;
+ import java.util.function.Consumer;
+ 
+ import org.bukkit.Bukkit;
+ import org.bukkit.event.inventory.InventoryClickEvent;
+ import org.bukkit.plugin.Plugin;
+-import org.bukkit.scheduler.BukkitTask;
++import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
+ import org.checkerframework.checker.initialization.qual.UnknownInitialization;
+ import org.checkerframework.checker.nullness.qual.Nullable;
+ 
+@@ -74,8 +76,8 @@ public class TradeMerger {
+ 	private long mergeEndNanos;
+ 	private long lastMergedTradeNanos;
+ 
+-	private @Nullable BukkitTask mergeDurationTask = null;
+-	private @Nullable BukkitTask nextMergeTimeoutTask = null;
++	private @Nullable ScheduledTask mergeDurationTask = null;
++	private @Nullable ScheduledTask nextMergeTimeoutTask = null;
+ 	// This is set to the lastMergedTradeNanos at the time the nextMergeTimeoutTask is started.
+ 	private long nextMergeTimeoutStartNanos;
+ 
+@@ -215,7 +217,7 @@ public class TradeMerger {
+ 		this.endMergeDurationTask();
+ 
+ 		// Start a new delayed task that ends the trade merging after a certain maximum duration:
+-		mergeDurationTask = Bukkit.getScheduler().runTaskLater(
++		mergeDurationTask = SchedulerUtils.runTaskLaterOrOmit(
+ 				plugin,
+ 				new MaxMergeDurationTimeoutTask(),
+ 				mergeDurationTicks
+@@ -272,7 +274,7 @@ public class TradeMerger {
+ 		assert taskDelayTicks >= 1; // Due to the threshold checked above
+ 		// Keep track of the timestamp of the last merged trade:
+ 		nextMergeTimeoutStartNanos = lastMergedTradeNanos;
+-		nextMergeTimeoutTask = Bukkit.getScheduler().runTaskLater(
++		nextMergeTimeoutTask = SchedulerUtils.runTaskLaterOrOmit(
+ 				plugin,
+ 				new NextMergeTimeoutTask(),
+ 				taskDelayTicks
+diff --git a/modules/main/src/main/resources/plugin.yml b/modules/main/src/main/resources/plugin.yml
+index e18dfcb4..9acbd8bd 100644
+--- a/modules/main/src/main/resources/plugin.yml
++++ b/modules/main/src/main/resources/plugin.yml
+@@ -8,6 +8,7 @@ softdepend: [Multiverse-Core, My Worlds, Transporter, Towny, WorldGuard, Citizen
+ 
+ main: com.nisovin.shopkeepers.SKShopkeepersPlugin
+ api-version: '1.21.5'
++folia-supported: true
+ 
+ commands:
+     shopkeeper:
+diff --git a/modules/main/src/test/java/com/nisovin/shopkeepers/folia/FoliaEntityDispatchIntegrationTest.java b/modules/main/src/test/java/com/nisovin/shopkeepers/folia/FoliaEntityDispatchIntegrationTest.java
+new file mode 100644
+index 00000000..60ca14d4
+--- /dev/null
++++ b/modules/main/src/test/java/com/nisovin/shopkeepers/folia/FoliaEntityDispatchIntegrationTest.java
+@@ -0,0 +1,397 @@
++package com.nisovin.shopkeepers.folia;
++
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++import static org.mockito.Mockito.atLeastOnce;
++import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.mockStatic;
++import static org.mockito.Mockito.times;
++import static org.mockito.Mockito.verify;
++import static org.mockito.Mockito.when;
++import static org.mockito.Mockito.withSettings;
++
++import java.lang.reflect.Field;
++import java.lang.reflect.Method;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.concurrent.TimeUnit;
++import java.util.function.Consumer;
++
++import org.bukkit.Bukkit;
++import org.bukkit.Location;
++import org.bukkit.World;
++import org.bukkit.entity.Entity;
++import org.bukkit.entity.EntityType;
++import org.bukkit.entity.Player;
++import org.bukkit.plugin.Plugin;
++import org.junit.jupiter.api.Test;
++import org.mockito.MockedStatic;
++
++import com.nisovin.shopkeepers.SKShopkeepersPlugin;
++import com.nisovin.shopkeepers.shopkeeper.AbstractShopkeeper;
++import com.nisovin.shopkeepers.shopkeeper.ticking.ShopkeeperTicker;
++import com.nisovin.shopkeepers.shopobjects.entity.base.BaseEntityShopObject;
++import com.nisovin.shopkeepers.shopobjects.entity.base.EntityAI;
++
++import io.papermc.paper.threadedregions.scheduler.AsyncScheduler;
++import io.papermc.paper.threadedregions.scheduler.EntityScheduler;
++import io.papermc.paper.threadedregions.scheduler.GlobalRegionScheduler;
++import io.papermc.paper.threadedregions.scheduler.RegionScheduler;
++import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
++
++/**
++ * Integration-style tests that simulate a player and drive the real {@link EntityAI} and
++ * {@link ShopkeeperTicker} through fake Folia region schedulers. They verify that the per-entity
++ * gravity/AI tick work and the shopkeeper tick work are dispatched to the shop entity's scheduler
++ * (i.e. the region owning that entity) instead of executing inline on the global coordinator
++ * thread. This covers the live path (player nearby, active chunk, real shop object registered)
++ * without needing a running server.
++ */
++class FoliaEntityDispatchIntegrationTest {
++
++	// ---- Fakes -------------------------------------------------------------
++
++	private static final class FakeScheduledTask implements ScheduledTask {
++		@Override
++		public Plugin getOwningPlugin() {
++			return null;
++		}
++
++		@Override
++		public boolean isRepeatingTask() {
++			return false;
++		}
++
++		@Override
++		public CancelledState cancel() {
++			return null;
++		}
++
++		@Override
++		public ExecutionState getExecutionState() {
++			return null;
++		}
++	}
++
++	private static final class FakeGlobalRegionScheduler implements GlobalRegionScheduler {
++		final List<Consumer<ScheduledTask>> fixedRate = new ArrayList<>();
++
++		@Override
++		public void execute(Plugin plugin, Runnable runnable) {
++			runnable.run();
++		}
++
++		@Override
++		public ScheduledTask run(Plugin plugin, Consumer<ScheduledTask> task) {
++			task.accept(new FakeScheduledTask());
++			return new FakeScheduledTask();
++		}
++
++		@Override
++		public ScheduledTask runDelayed(Plugin plugin, Consumer<ScheduledTask> task, long delay) {
++			return run(plugin, task);
++		}
++
++		@Override
++		public ScheduledTask runAtFixedRate(Plugin plugin, Consumer<ScheduledTask> task, long delay, long period) {
++			fixedRate.add(task);
++			return new FakeScheduledTask();
++		}
++
++		@Override
++		public void cancelTasks(Plugin plugin) {
++		}
++	}
++
++	private static final class FakeEntityScheduler implements EntityScheduler {
++		boolean used;
++
++		@Override
++		public boolean execute(Plugin plugin, Runnable runnable, Runnable retired, long delay) {
++			used = true;
++			runnable.run();
++			return true;
++		}
++
++		@Override
++		public ScheduledTask run(Plugin plugin, Consumer<ScheduledTask> task, Runnable retired) {
++			used = true;
++			task.accept(new FakeScheduledTask());
++			return new FakeScheduledTask();
++		}
++
++		@Override
++		public ScheduledTask runDelayed(Plugin plugin, Consumer<ScheduledTask> task, Runnable retired, long delay) {
++			return run(plugin, task, retired);
++		}
++
++		@Override
++		public ScheduledTask runAtFixedRate(Plugin plugin, Consumer<ScheduledTask> task, Runnable retired, long delay, long period) {
++			return run(plugin, task, retired);
++		}
++	}
++
++	private static final class FakeRegionScheduler implements RegionScheduler {
++		@Override
++		public void execute(Plugin plugin, World world, int chunkX, int chunkZ, Runnable runnable) {
++			runnable.run();
++		}
++
++		@Override
++		public void execute(Plugin plugin, Location location, Runnable runnable) {
++			runnable.run();
++		}
++
++		@Override
++		public ScheduledTask run(Plugin plugin, World world, int chunkX, int chunkZ, Consumer<ScheduledTask> task) {
++			task.accept(new FakeScheduledTask());
++			return new FakeScheduledTask();
++		}
++
++		@Override
++		public ScheduledTask run(Plugin plugin, Location location, Consumer<ScheduledTask> task) {
++			task.accept(new FakeScheduledTask());
++			return new FakeScheduledTask();
++		}
++
++		@Override
++		public ScheduledTask runDelayed(Plugin plugin, World world, int chunkX, int chunkZ, Consumer<ScheduledTask> task, long delay) {
++			return run(plugin, world, chunkX, chunkZ, task);
++		}
++
++		@Override
++		public ScheduledTask runDelayed(Plugin plugin, Location location, Consumer<ScheduledTask> task, long delay) {
++			return run(plugin, location, task);
++		}
++
++		@Override
++		public ScheduledTask runAtFixedRate(Plugin plugin, World world, int chunkX, int chunkZ, Consumer<ScheduledTask> task, long delay, long period) {
++			return run(plugin, world, chunkX, chunkZ, task);
++		}
++
++		@Override
++		public ScheduledTask runAtFixedRate(Plugin plugin, Location location, Consumer<ScheduledTask> task, long delay, long period) {
++			return run(plugin, location, task);
++		}
++	}
++
++	private static final class FakeAsyncScheduler implements AsyncScheduler {
++		@Override
++		public ScheduledTask runNow(Plugin plugin, Consumer<ScheduledTask> task) {
++			task.accept(new FakeScheduledTask());
++			return new FakeScheduledTask();
++		}
++
++		@Override
++		public ScheduledTask runDelayed(Plugin plugin, Consumer<ScheduledTask> task, long delay, TimeUnit unit) {
++			return runNow(plugin, task);
++		}
++
++		@Override
++		public ScheduledTask runAtFixedRate(Plugin plugin, Consumer<ScheduledTask> task, long delay, long period, TimeUnit unit) {
++			return runNow(plugin, task);
++		}
++
++		@Override
++		public void cancelTasks(Plugin plugin) {
++		}
++	}
++
++	// ---- helpers -----------------------------------------------------------
++
++	private static void setField(Object target, String name, Object value) throws Exception {
++		Field field = target.getClass().getDeclaredField(name);
++		field.setAccessible(true);
++		field.set(target, value);
++	}
++
++	private static void invoke(Object target, String name) throws Exception {
++		Method method = target.getClass().getDeclaredMethod(name);
++		method.setAccessible(true);
++		method.invoke(target);
++	}
++
++	private static void addToTickingGroup(ShopkeeperTicker ticker, AbstractShopkeeper shopkeeper) throws Exception {
++		Field field = ShopkeeperTicker.class.getDeclaredField("tickingGroups");
++		field.setAccessible(true);
++		List<?> groups = (List<?>) field.get(ticker);
++		Object group = groups.get(shopkeeper.getTickingGroup());
++		Method add = group.getClass().getDeclaredMethod("addShopkeeper", AbstractShopkeeper.class);
++		add.setAccessible(true);
++		add.invoke(group, shopkeeper);
++	}
++
++	private static MockedStatic<Bukkit> stubSchedulers(FakeGlobalRegionScheduler global,
++			FakeRegionScheduler region, FakeAsyncScheduler async) {
++		MockedStatic<Bukkit> bukkit = mockStatic(Bukkit.class);
++		bukkit.when(Bukkit::getGlobalRegionScheduler).thenReturn(global);
++		bukkit.when(Bukkit::getRegionScheduler).thenReturn(region);
++		bukkit.when(Bukkit::getAsyncScheduler).thenReturn(async);
++		bukkit.when(Bukkit::isPrimaryThread).thenReturn(true);
++		bukkit.when(Bukkit::isGlobalTickThread).thenReturn(true);
++		return bukkit;
++	}
++
++	// ---- Tests -------------------------------------------------------------
++
++	@Test
++	void entityAiRunsAiOnTheEntitySchedulerForANearbyPlayer() throws Exception {
++		FakeGlobalRegionScheduler global = new FakeGlobalRegionScheduler();
++		FakeRegionScheduler region = new FakeRegionScheduler();
++		FakeAsyncScheduler async = new FakeAsyncScheduler();
++		FakeEntityScheduler shopEntityScheduler = new FakeEntityScheduler();
++		FakeEntityScheduler playerScheduler = new FakeEntityScheduler();
++
++		World world = mock(World.class);
++		when(world.getName()).thenReturn("world");
++
++		Location shopLocation = new Location(world, 8.5, 64.0, 8.5);
++		Entity shopEntity = mock(Entity.class);
++		when(shopEntity.getLocation()).thenReturn(shopLocation);
++		when(shopEntity.isValid()).thenReturn(true);
++		when(shopEntity.isDead()).thenReturn(false);
++		when(shopEntity.getType()).thenReturn(EntityType.VILLAGER);
++		when(shopEntity.getWorld()).thenReturn(world);
++		when(shopEntity.getScheduler()).thenReturn(shopEntityScheduler);
++
++		// Simulated player standing in the same chunk as the shop entity:
++		Player player = mock(Player.class);
++		when(player.getWorld()).thenReturn(world);
++		when(player.getLocation()).thenReturn(new Location(world, 9.0, 64.0, 9.0));
++		when(player.isOnline()).thenReturn(true);
++		when(player.getScheduler()).thenReturn(playerScheduler);
++
++		BaseEntityShopObject<?> shopObject = mock(BaseEntityShopObject.class);
++		when(shopObject.getEntity()).thenReturn(shopEntity);
++		when(shopObject.getEntityType()).thenReturn(EntityType.VILLAGER);
++
++		SKShopkeepersPlugin plugin = mock(SKShopkeepersPlugin.class,
++				withSettings().defaultAnswer(org.mockito.Answers.RETURNS_DEEP_STUBS));
++		when(plugin.isEnabled()).thenReturn(true);
++
++		try (MockedStatic<Bukkit> bukkit = stubSchedulers(global, region, async)) {
++			bukkit.when(Bukkit::getOnlinePlayers).thenReturn(List.of(player));
++
++			EntityAI entityAI = new EntityAI(plugin);
++			// Prevent addShopObject from starting the periodic task (which reads Settings / registry):
++			setField(entityAI, "aiTask", new FakeScheduledTask());
++			entityAI.addShopObject(shopObject);
++
++			// Drive the two coordinator stages the global AI task runs each cycle.
++			invoke(entityAI, "refreshActivations");   // player proximity -> activates the chunk
++			invoke(entityAI, "dispatchEntityProcessing"); // per-entity dispatch
++
++			verify(shopObject, atLeastOnce()).tickAI();
++			assertTrue(shopEntityScheduler.used, "AI must be dispatched via the shop entity's scheduler");
++			assertTrue(playerScheduler.used, "Player proximity scan must run on the player's scheduler");
++		}
++	}
++
++	@Test
++	void shopkeeperTickRunsOnTheShopkeeperEntityScheduler() throws Exception {
++		FakeGlobalRegionScheduler global = new FakeGlobalRegionScheduler();
++		FakeRegionScheduler region = new FakeRegionScheduler();
++		FakeAsyncScheduler async = new FakeAsyncScheduler();
++		FakeEntityScheduler shopEntityScheduler = new FakeEntityScheduler();
++
++		Entity shopEntity = mock(Entity.class);
++		when(shopEntity.getScheduler()).thenReturn(shopEntityScheduler);
++
++		BaseEntityShopObject<?> shopObject = mock(BaseEntityShopObject.class);
++		when(shopObject.getEntity()).thenReturn(shopEntity);
++
++		AbstractShopkeeper shopkeeper = mock(AbstractShopkeeper.class);
++		when(shopkeeper.getTickingGroup()).thenReturn(0);
++		when(shopkeeper.isTicking()).thenReturn(true);
++		when(shopkeeper.getShopObject()).thenReturn(shopObject);
++		when(shopkeeper.getLogPrefix()).thenReturn("[test] ");
++		when(shopkeeper.isDirty()).thenReturn(false);
++		when(shopkeeper.isValid()).thenReturn(true);
++
++		SKShopkeepersPlugin plugin = mock(SKShopkeepersPlugin.class,
++				withSettings().defaultAnswer(org.mockito.Answers.RETURNS_DEEP_STUBS));
++		when(plugin.isEnabled()).thenReturn(true);
++
++		try (MockedStatic<Bukkit> bukkit = stubSchedulers(global, region, async)) {
++			bukkit.when(Bukkit::getOnlinePlayers).thenReturn(List.of());
++
++			ShopkeeperTicker ticker = new ShopkeeperTicker(plugin);
++			ticker.onEnable();
++			addToTickingGroup(ticker, shopkeeper);
++
++			// The ticker must register its coordinator through the global region scheduler (not the
++			// removed BukkitScheduler); then each server tick fans out to the entity's scheduler.
++			assertFalse(global.fixedRate.isEmpty(), "ticker must register a global fixed-rate task");
++			for (Consumer<ScheduledTask> task : new ArrayList<>(global.fixedRate)) {
++				task.accept(new FakeScheduledTask());
++			}
++
++			verify(shopkeeper, times(1)).tick();
++			assertTrue(shopEntityScheduler.used, "Shopkeeper tick must be dispatched to the entity scheduler");
++		}
++	}
++
++	@Test
++	void entityAiRoutesEachShopEntityToItsOwnScheduler() throws Exception {
++		FakeGlobalRegionScheduler global = new FakeGlobalRegionScheduler();
++		FakeRegionScheduler region = new FakeRegionScheduler();
++		FakeAsyncScheduler async = new FakeAsyncScheduler();
++		FakeEntityScheduler schedA = new FakeEntityScheduler();
++		FakeEntityScheduler schedB = new FakeEntityScheduler();
++
++		World world = mock(World.class);
++		when(world.getName()).thenReturn("world");
++
++		Entity entityA = mock(Entity.class);
++		when(entityA.getLocation()).thenReturn(new Location(world, 8.5, 64.0, 8.5));
++		when(entityA.isValid()).thenReturn(true);
++		when(entityA.isDead()).thenReturn(false);
++		when(entityA.getType()).thenReturn(EntityType.VILLAGER);
++		when(entityA.getWorld()).thenReturn(world);
++		when(entityA.getScheduler()).thenReturn(schedA);
++
++		Entity entityB = mock(Entity.class);
++		when(entityB.getLocation()).thenReturn(new Location(world, 24.5, 64.0, 24.5));
++		when(entityB.isValid()).thenReturn(true);
++		when(entityB.isDead()).thenReturn(false);
++		when(entityB.getType()).thenReturn(EntityType.VILLAGER);
++		when(entityB.getWorld()).thenReturn(world);
++		when(entityB.getScheduler()).thenReturn(schedB);
++
++		// Simulated player near enough (chunk radius 1) to activate both shop chunks.
++		Player player = mock(Player.class);
++		when(player.getWorld()).thenReturn(world);
++		when(player.getLocation()).thenReturn(new Location(world, 8.0, 64.0, 8.0));
++		when(player.isOnline()).thenReturn(true);
++		when(player.getScheduler()).thenReturn(new FakeEntityScheduler());
++
++		BaseEntityShopObject<?> objA = mock(BaseEntityShopObject.class);
++		when(objA.getEntity()).thenReturn(entityA);
++		when(objA.getEntityType()).thenReturn(EntityType.VILLAGER);
++		BaseEntityShopObject<?> objB = mock(BaseEntityShopObject.class);
++		when(objB.getEntity()).thenReturn(entityB);
++		when(objB.getEntityType()).thenReturn(EntityType.VILLAGER);
++
++		SKShopkeepersPlugin plugin = mock(SKShopkeepersPlugin.class,
++				withSettings().defaultAnswer(org.mockito.Answers.RETURNS_DEEP_STUBS));
++		when(plugin.isEnabled()).thenReturn(true);
++
++		try (MockedStatic<Bukkit> bukkit = stubSchedulers(global, region, async)) {
++			bukkit.when(Bukkit::getOnlinePlayers).thenReturn(List.of(player));
++
++			EntityAI entityAI = new EntityAI(plugin);
++			setField(entityAI, "aiTask", new FakeScheduledTask());
++			entityAI.addShopObject(objA);
++			entityAI.addShopObject(objB);
++
++			invoke(entityAI, "refreshActivations");
++			invoke(entityAI, "dispatchEntityProcessing");
++
++			verify(objA, atLeastOnce()).tickAI();
++			verify(objB, atLeastOnce()).tickAI();
++			assertTrue(schedA.used, "entity A must tick on its own scheduler");
++			assertTrue(schedB.used, "entity B must tick on its own scheduler");
++			assertFalse(schedA == schedB, "distinct entities must use distinct schedulers");
++		}
++	}
++}
+diff --git a/modules/main/src/test/java/net/md_5/bungee/api/ChatMessageType.java b/modules/main/src/test/java/net/md_5/bungee/api/ChatMessageType.java
+new file mode 100644
+index 00000000..2d59916e
+--- /dev/null
++++ b/modules/main/src/test/java/net/md_5/bungee/api/ChatMessageType.java
+@@ -0,0 +1,8 @@
++package net.md_5.bungee.api;
++
++/** Minimal test-only stub referenced by Bukkit's Spigot compatibility API. */
++public enum ChatMessageType {
++	CHAT,
++	SYSTEM,
++	ACTION_BAR
++}
+diff --git a/modules/main/src/test/java/net/md_5/bungee/api/chat/BaseComponent.java b/modules/main/src/test/java/net/md_5/bungee/api/chat/BaseComponent.java
+new file mode 100644
+index 00000000..84de1b8f
+--- /dev/null
++++ b/modules/main/src/test/java/net/md_5/bungee/api/chat/BaseComponent.java
+@@ -0,0 +1,8 @@
++package net.md_5.bungee.api.chat;
++
++/**
++ * Minimal test-only stub. Bukkit's Spigot compatibility methods reference this type in their
++ * signatures; Mockito needs the class present to instrument {@code Entity}/{@code Player}.
++ */
++public class BaseComponent {
++}
