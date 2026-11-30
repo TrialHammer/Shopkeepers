@@ -1,0 +1,31 @@
+diff --git a/gradle.properties b/gradle.properties
+index 794e725b..63fdb254 100644
+--- a/gradle.properties
++++ b/gradle.properties
+@@ -1,4 +1,5 @@
+ org.gradle.parallel=true
++org.gradle.java.installations.fromEnv=JAVA21_HOME
+ 
+ systemProp.user.language=en
+ systemProp.user.country=US
+diff --git a/modules/shared/nmsModulePaper.gradle b/modules/shared/nmsModulePaper.gradle
+index 7f215a66..be50e78e 100644
+--- a/modules/shared/nmsModulePaper.gradle
++++ b/modules/shared/nmsModulePaper.gradle
+@@ -12,6 +12,16 @@ if (!project.hasProperty('craftbukkitVersion')) {
+ 	throw new GradleException("Property 'craftbukkitVersion' must be defined before applying this script.")
+ }
+ 
++// Some 1.21 dev bundles ship a Codebook/ASM that cannot read JDK 25 classes.
++// Only change the JVM used for userdev setup, not the project's compiler toolchain.
++if (craftbukkitVersion.startsWith('1.21.')) {
++	paperweight {
++		javaLauncher = javaToolchains.launcherFor {
++			languageVersion = JavaLanguageVersion.of(21)
++		}
++	}
++}
++
+ repositories {
+ 	// Paper
+ 	maven { url = 'https://repo.papermc.io/repository/maven-public/' }

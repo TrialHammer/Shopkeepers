@@ -6,10 +6,13 @@ pinned by the parent repository.
 
 ## Prerequisites
 
-- JDK 21 (the Gradle build requires it).
+- JDK 25 to run Gradle and build the Minecraft 26.x adapters.
+- JDK 21 for Paperweight setup of the Minecraft 1.21.x dev bundles. Gradle
+  can use a detected installation, or set `JAVA21_HOME` to its installation
+  directory. Keep `JAVA_HOME` pointing at JDK 25.
 - A clone made with `git clone --recurse-submodules`, or run
   `git submodule update --init --recursive` from the repository root.
-- Spigot API artifacts installed once on a fresh checkout:
+- Spigot and CraftBukkit build artifacts installed once on a fresh checkout:
   `Shopkeepers/scripts/installSpigotDependencies.sh`.
 
 ## Commands
@@ -33,3 +36,6 @@ make test     # fast: compile + run tests on the patched tree
 - `0001-folia-support.patch` - Folia support: region/entity schedulers, per-shop-entity
   ticking in `ShopkeeperTicker`/`EntityAI`, `SchedulerUtils`, `folia-supported: true`,
   and a simulated-player integration test.
+- `0002-use-java-21-for-legacy-paperweight.patch` - Run the 1.21.x dev bundles'
+  setup with Java 21, so their older Codebook/ASM does not read JDK 25 classes.
+  The Minecraft 26.x adapters keep their Java 25 toolchain.
