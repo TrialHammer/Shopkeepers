@@ -1,0 +1,3804 @@
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/commands/Confirmations.java b/modules/main/src/main/java/com/nisovin/shopkeepers/commands/Confirmations.java
+index a71ef21b..1eda392d 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/commands/Confirmations.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/commands/Confirmations.java
+@@ -1,7 +1,7 @@
+ package com.nisovin.shopkeepers.commands;
+ 
+-import java.util.HashMap;
+ import java.util.Map;
++import java.util.concurrent.ConcurrentHashMap;
+ 
+ import org.bukkit.command.CommandSender;
+ import org.bukkit.command.ProxiedCommandSender;
+@@ -42,7 +42,7 @@ public class Confirmations {
+ 	private final Plugin plugin;
+ 	// The type of key that is used to track pending confirmations depends on the type of
+ 	// CommandSender.
+-	private final Map<Object, PendingConfirmation> pendingConfirmations = new HashMap<>();
++	private final Map<Object, PendingConfirmation> pendingConfirmations = new ConcurrentHashMap<>();
+ 
+ 	public Confirmations(Plugin plugin) {
+ 		this.plugin = plugin;
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/container/SKShopContainer.java b/modules/main/src/main/java/com/nisovin/shopkeepers/container/SKShopContainer.java
+index d7a0b92a..31e97b7c 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/container/SKShopContainer.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/container/SKShopContainer.java
+@@ -5,7 +5,11 @@ import java.util.Collections;
+ import java.util.List;
+ import java.util.Set;
+ 
++import org.bukkit.Bukkit;
++import org.bukkit.World;
+ import org.bukkit.block.Block;
++import org.bukkit.block.BlockFace;
++import org.bukkit.block.data.type.Chest;
+ import org.bukkit.entity.Player;
+ import org.bukkit.inventory.Inventory;
+ import org.checkerframework.checker.nullness.qual.Nullable;
+@@ -18,6 +22,7 @@ import com.nisovin.shopkeepers.api.shopkeeper.container.ShopContainerType;
+ import com.nisovin.shopkeepers.config.Settings;
+ import com.nisovin.shopkeepers.util.annotations.ReadOnly;
+ import com.nisovin.shopkeepers.util.bukkit.BlockLocation;
++import com.nisovin.shopkeepers.util.bukkit.SchedulerUtils;
+ import com.nisovin.shopkeepers.util.data.container.DataContainer;
+ import com.nisovin.shopkeepers.util.data.container.value.DataValue;
+ import com.nisovin.shopkeepers.util.data.property.BasicProperty;
+@@ -74,13 +79,43 @@ public final class SKShopContainer implements ShopContainer {
+ 		return location.getZ();
+ 	}
+ 
++	// An unavailable container is not necessarily broken (e.g. its chunk belongs to another region).
++	public static boolean canAccessBlock(ShopContainer container) {
++		if (!SchedulerUtils.isFolia()) return true;
++		World world = Bukkit.getWorld(container.getWorldName());
++		return world != null && ownsLoadedChunk(world, container.getX(), container.getZ());
++	}
++
++	private static boolean ownsLoadedChunk(World world, int blockX, int blockZ) {
++		int x = blockX >> 4;
++		int z = blockZ >> 4;
++		return Bukkit.isOwnedByCurrentRegion(world, x, z) && world.isChunkLoaded(x, z);
++	}
++
++	public static boolean canAccessInventory(ShopContainer container) {
++		if (!canAccessBlock(container)) return false;
++		if (!SchedulerUtils.isFolia()) return true;
++		Block block = container.getBlock();
++		if (block == null || !(block.getBlockData() instanceof Chest chest)
++				|| chest.getType() == Chest.Type.SINGLE) {
++			return true;
++		}
++
++		// Bukkit exposes a combined inventory for double chests.
++		BlockFace facing = chest.getFacing();
++		int sign = chest.getType() == Chest.Type.LEFT ? 1 : -1;
++		return ownsLoadedChunk(block.getWorld(),
++				block.getX() - sign * facing.getModZ(), block.getZ() + sign * facing.getModX());
++	}
++
+ 	@Override
+ 	public @Nullable Block getBlock() {
+-		return location.getBlock();
++		return canAccessBlock(this) ? location.getBlock() : null;
+ 	}
+ 
+ 	@Override
+ 	public @Nullable Inventory getInventory() {
++		if (!canAccessInventory(this)) return null;
+ 		Block block = this.getBlock();
+ 		if (block == null) return null;
+ 		if (!ShopContainers.isSupportedContainer(block.getType())) return null;
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/container/protection/ProtectedContainers.java b/modules/main/src/main/java/com/nisovin/shopkeepers/container/protection/ProtectedContainers.java
+index 913eb738..b6d56ad7 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/container/protection/ProtectedContainers.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/container/protection/ProtectedContainers.java
+@@ -2,9 +2,10 @@ package com.nisovin.shopkeepers.container.protection;
+ 
+ import java.util.ArrayList;
+ import java.util.Collections;
+-import java.util.HashMap;
+ import java.util.List;
+ import java.util.Map;
++import java.util.concurrent.ConcurrentHashMap;
++import java.util.concurrent.CopyOnWriteArrayList;
+ 
+ import org.bukkit.Bukkit;
+ import org.bukkit.block.Block;
+@@ -22,7 +23,6 @@ import com.nisovin.shopkeepers.container.ShopContainers;
+ import com.nisovin.shopkeepers.shopkeeper.player.AbstractPlayerShopkeeper;
+ import com.nisovin.shopkeepers.util.bukkit.BlockLocation;
+ import com.nisovin.shopkeepers.util.bukkit.BlockUtils;
+-import com.nisovin.shopkeepers.util.bukkit.MutableBlockLocation;
+ import com.nisovin.shopkeepers.util.bukkit.PermissionUtils;
+ import com.nisovin.shopkeepers.util.java.Validate;
+ 
+@@ -68,13 +68,10 @@ import com.nisovin.shopkeepers.util.java.Validate;
+  */
+ public class ProtectedContainers {
+ 
+-	// Does not need to be reset after every use.
+-	private static final MutableBlockLocation sharedBlockLocation = new MutableBlockLocation();
+-
+ 	private final SKShopkeepersPlugin plugin;
+ 	private final ContainerProtectionListener containerProtectionListener = new ContainerProtectionListener(Unsafe.initialized(this));
+ 	private final InventoryMoveItemListener inventoryMoveItemListener = new InventoryMoveItemListener(Unsafe.initialized(this));
+-	private final Map<BlockLocation, List<AbstractPlayerShopkeeper>> protectedContainers = new HashMap<>();
++	private final Map<BlockLocation, List<AbstractPlayerShopkeeper>> protectedContainers = new ConcurrentHashMap<>();
+ 
+ 	public ProtectedContainers(SKShopkeepersPlugin plugin) {
+ 		this.plugin = plugin;
+@@ -98,21 +95,14 @@ public class ProtectedContainers {
+ 
+ 	// Protected containers:
+ 
+-	private BlockLocation getSharedKey(String worldName, int x, int y, int z) {
+-		sharedBlockLocation.set(worldName, x, y, z);
+-		return sharedBlockLocation;
+-	}
+-
+ 	public void addContainer(BlockLocation location, AbstractPlayerShopkeeper shopkeeper) {
+ 		Validate.notNull(location, "location is null");
+ 		Validate.notNull(shopkeeper, "shopkeeper is null");
+-		List<AbstractPlayerShopkeeper> shopkeepers = protectedContainers.computeIfAbsent(
+-				location.immutable(),
+-				// There is usually at most one shopkeeper using the same container:
+-				key -> new ArrayList<>(1)
+-		);
+-		assert shopkeepers != null;
+-		shopkeepers.add(shopkeeper);
++		protectedContainers.compute(location.immutable(), (key, shopkeepers) -> {
++			if (shopkeepers == null) shopkeepers = new CopyOnWriteArrayList<>();
++			shopkeepers.add(shopkeeper);
++			return shopkeepers;
++		});
+ 	}
+ 
+ 	public void removeContainer(BlockLocation location, AbstractPlayerShopkeeper shopkeeper) {
+@@ -139,7 +129,7 @@ public class ProtectedContainers {
+ 			int y,
+ 			int z
+ 	) {
+-		BlockLocation key = this.getSharedKey(worldName, x, y, z);
++		BlockLocation key = new BlockLocation(worldName, x, y, z);
+ 		return protectedContainers.get(key);
+ 	}
+ 
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/container/protection/RemoveShopOnContainerBreak.java b/modules/main/src/main/java/com/nisovin/shopkeepers/container/protection/RemoveShopOnContainerBreak.java
+index 4a133cfb..d18e34ec 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/container/protection/RemoveShopOnContainerBreak.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/container/protection/RemoveShopOnContainerBreak.java
+@@ -14,6 +14,7 @@ import com.nisovin.shopkeepers.api.internal.util.Unsafe;
+ import com.nisovin.shopkeepers.api.shopkeeper.container.ShopContainer;
+ import com.nisovin.shopkeepers.api.shopkeeper.player.PlayerShopkeeper;
+ import com.nisovin.shopkeepers.config.Settings;
++import com.nisovin.shopkeepers.container.SKShopContainer;
+ import com.nisovin.shopkeepers.container.ShopContainers;
+ import com.nisovin.shopkeepers.shopcreation.ShopCreationItem;
+ import com.nisovin.shopkeepers.util.annotations.ReadOnly;
+@@ -184,6 +185,7 @@ public class RemoveShopOnContainerBreak {
+ 		boolean brokenContainerBlockIsContainer = false;
+ 
+ 		for (ShopContainer container : shopkeeper.getContainers()) {
++			if (!SKShopContainer.canAccessBlock(container)) return false;
+ 			Block containerBlock = container.getBlock();
+ 			if (containerBlock == null) continue;
+ 			if (brokenBlocks.contains(containerBlock)) {
+@@ -236,6 +238,7 @@ public class RemoveShopOnContainerBreak {
+ 			@Nullable Block excludedBlock
+ 	) {
+ 		for (ShopContainer container : shopkeeper.getContainers()) {
++			if (!SKShopContainer.canAccessBlock(container)) return true;
+ 			Block containerBlock = container.getBlock();
+ 			if (containerBlock == null) continue;
+ 			if (excludedBlock != null && containerBlock.equals(excludedBlock)) continue;
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/input/chat/ChatInput.java b/modules/main/src/main/java/com/nisovin/shopkeepers/input/chat/ChatInput.java
+index bf8cdfab..b7e98151 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/input/chat/ChatInput.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/input/chat/ChatInput.java
+@@ -61,7 +61,7 @@ public class ChatInput extends InputManager<String> implements Listener {
+ 		// Get the message:
+ 		String message = event.getMessage();
+ 
+-		// Process the request on the server's main thread:
+-		SchedulerUtils.runTaskOrOmit(plugin, () -> request.onInput(message));
++		// Process the request on the player’s owning region:
++		SchedulerUtils.runForEntityOrOmit(plugin, player, () -> request.onInput(message));
+ 	}
+ }
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/input/interaction/InteractionInput.java b/modules/main/src/main/java/com/nisovin/shopkeepers/input/interaction/InteractionInput.java
+index ac062756..8e4ea8d0 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/input/interaction/InteractionInput.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/input/interaction/InteractionInput.java
+@@ -1,8 +1,8 @@
+ package com.nisovin.shopkeepers.input.interaction;
+ 
+-import java.util.HashMap;
+ import java.util.Map;
+ import java.util.UUID;
++import java.util.concurrent.ConcurrentHashMap;
+ 
+ import org.bukkit.Bukkit;
+ import org.bukkit.entity.Player;
+@@ -126,7 +126,7 @@ public class InteractionInput extends InputManager<Event> implements Listener {
+ 	private static final long INTERACTION_DELAY_MILLIS = 50L;
+ 
+ 	// By player UUID:
+-	private final Map<UUID, MutableLong> lastHandledPlayerInteractionsMillis = new HashMap<>();
++	private final Map<UUID, MutableLong> lastHandledPlayerInteractionsMillis = new ConcurrentHashMap<>();
+ 
+ 	public InteractionInput(Plugin plugin) {
+ 		super(plugin);
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/lang/Messages.java b/modules/main/src/main/java/com/nisovin/shopkeepers/lang/Messages.java
+index 2b659f64..b266809f 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/lang/Messages.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/lang/Messages.java
+@@ -637,6 +637,7 @@ public class Messages extends Config {
+ 	public static Text cannotTradeWhileMemberOnline = Text.parse("&7You cannot trade while a member of this shop ('&e{member}&7') is online.");
+ 	public static Text cannotTradeUnexpectedTrade = Text.parse("&7Trade aborted: The traded items do not match what this shopkeeper expected.");
+ 	public static Text cannotTradeItemsNotStrictlyMatching = Text.parse("&7Trade aborted: The offered items do not exactly match the required items.");
++	public static Text cannotTradeContainerRegionUnavailable = Text.parse("&7Trade aborted: A shop container is not available in your current region.");
+ 	public static Text cannotTradeInsufficientStorageSpace = Text.parse("&7Trade aborted: This shop does not have enough storage space.");
+ 	public static Text cannotTradeInsufficientCurrency = Text.parse("&7Trade aborted: This shop does not have enough currency.");
+ 	public static Text cannotTradeInsufficientStock = Text.parse("&7Trade aborted: This shop does not have enough of the traded item.");
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/shopcreation/ShopCreationItemSelectionTask.java b/modules/main/src/main/java/com/nisovin/shopkeepers/shopcreation/ShopCreationItemSelectionTask.java
+index c8f80bb9..3cbca329 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/shopcreation/ShopCreationItemSelectionTask.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/shopcreation/ShopCreationItemSelectionTask.java
+@@ -2,11 +2,10 @@ package com.nisovin.shopkeepers.shopcreation;
+ 
+ import com.nisovin.shopkeepers.util.bukkit.SchedulerUtils;
+ 
+-import java.util.HashMap;
+ import java.util.Map;
+ import java.util.UUID;
++import java.util.concurrent.ConcurrentHashMap;
+ 
+-import org.bukkit.Bukkit;
+ import org.bukkit.entity.Player;
+ import org.bukkit.plugin.Plugin;
+ import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
+@@ -27,7 +26,7 @@ class ShopCreationItemSelectionTask implements Runnable {
+ 	private static final long DELAY_TICKS = 5L; // 0.25 seconds
+ 
+ 	// By player UUID:
+-	private static final Map<UUID, ShopCreationItemSelectionTask> activeTasks = new HashMap<>();
++	private static final Map<UUID, ShopCreationItemSelectionTask> activeTasks = new ConcurrentHashMap<>();
+ 
+ 	/**
+ 	 * Starts this task for the given player.
+@@ -95,7 +94,7 @@ class ShopCreationItemSelectionTask implements Runnable {
+ 	private void start() {
+ 		// Cancel previous task if already active:
+ 		this.cancel();
+-		bukkitTask = SchedulerUtils.runTaskLaterOrOmit(plugin, this, DELAY_TICKS);
++		bukkitTask = SchedulerUtils.runForEntityLaterOrOmit(plugin, player, this, DELAY_TICKS);
+ 	}
+ 
+ 	// Note: Performs no cleanup.
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/AbstractShopkeeper.java b/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/AbstractShopkeeper.java
+index 86cce292..ccd4df53 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/AbstractShopkeeper.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/AbstractShopkeeper.java
+@@ -65,6 +65,7 @@ import com.nisovin.shopkeepers.util.annotations.ReadWrite;
+ import com.nisovin.shopkeepers.util.bukkit.BlockLocation;
+ import com.nisovin.shopkeepers.util.bukkit.ColorUtils;
+ import com.nisovin.shopkeepers.util.bukkit.LocationUtils;
++import com.nisovin.shopkeepers.util.bukkit.SchedulerUtils;
+ import com.nisovin.shopkeepers.util.bukkit.PermissionUtils;
+ import com.nisovin.shopkeepers.util.bukkit.TextUtils;
+ import com.nisovin.shopkeepers.util.data.container.DataContainer;
+@@ -149,12 +150,12 @@ public abstract class AbstractShopkeeper implements Shopkeeper {
+ 	private AbstractShopObject shopObject = Unsafe.uncheckedNull(); // Not null after initialization
+ 	// TODO Move location information into ShopObject?
+ 	// Immutable instances, null for virtual shops, always has a world name:
+-	private @Nullable BlockLocation location;
+-	private float yaw;
++	private volatile @Nullable BlockLocation location;
++	private volatile float yaw;
+ 
+-	private @Nullable ChunkCoords chunkCoords; // Null for virtual shops
++	private volatile @Nullable ChunkCoords chunkCoords; // Null for virtual shops
+ 	// The ChunkCoords by which the shopkeeper is currently stored:
+-	private @Nullable ChunkCoords lastChunkCoords = null;
++	private volatile @Nullable ChunkCoords lastChunkCoords = null;
+ 	private boolean open = true;
+ 	private String name = ""; // Not null, can be empty
+ 
+@@ -170,11 +171,11 @@ public abstract class AbstractShopkeeper implements Shopkeeper {
+ 	// Whether there have been changes to the shopkeeper's data that the storage is not yet aware
+ 	// of. A value of 'false' only indicates that the storage is aware of the latest data of the
+ 	// shopkeeper, not that it has actually persisted the data to disk yet.
+-	private boolean dirty = false;
++	private volatile boolean dirty = false;
+ 	// Is currently registered:
+-	private boolean valid = false;
+-	private boolean active = false;
+-	private boolean ticking = false;
++	private volatile boolean valid = false;
++	private volatile boolean active = false;
++	private volatile boolean ticking = false;
+ 
+ 	// UI type identifier -> ViewProvider
+ 	private final Map<String, ViewProvider> viewProviders = new HashMap<>();
+@@ -1141,6 +1142,30 @@ public abstract class AbstractShopkeeper implements Shopkeeper {
+ 	public final void teleport(Location location, @Nullable BlockFace attachedBlockFace) {
+ 		Validate.notNull(location, "location is null");
+ 
++		if (SchedulerUtils.isFolia() && this.isValid()) {
++			var plugin = SKShopkeepersPlugin.getInstance();
++			var source = this.getLocation();
++			var destination = location.clone();
++			if (source != null && !SchedulerUtils.owns(source)) {
++				SchedulerUtils.runAtOrOmit(plugin, source, () -> {
++					if (this.isValid() && source.equals(this.getLocation())) {
++						this.teleport(destination, attachedBlockFace);
++					}
++				});
++				return;
++			}
++
++			if (!SchedulerUtils.owns(destination)) {
++				// Remove the old object on its own region before spawning it at the new position.
++				plugin.getShopkeeperRegistry().getChunkActivator().deactivateShopkeeper(this);
++				SchedulerUtils.runAtOrOmit(plugin, destination, () -> {
++					if (!this.isValid() || !java.util.Objects.equals(source, this.getLocation())) return;
++					this.setLocation(destination, attachedBlockFace);
++				});
++				return;
++			}
++		}
++
+ 		boolean spawned = shopObject.isSpawned();
+ 
+ 		// This throws an exception if the shopkeeper cannot be moved (virtual shopkeepers) or if
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/activation/ChunkData.java b/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/activation/ChunkData.java
+index 56abc28b..e5a58227 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/activation/ChunkData.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/activation/ChunkData.java
+@@ -4,6 +4,7 @@ import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
+ import org.checkerframework.checker.nullness.qual.Nullable;
+ 
+ import com.nisovin.shopkeepers.api.util.ChunkCoords;
++import com.nisovin.shopkeepers.util.bukkit.SchedulerUtils;
+ import com.nisovin.shopkeepers.util.java.Validate;
+ 
+ final class ChunkData {
+@@ -12,17 +13,17 @@ final class ChunkData {
+ 	// This flag differs from the chunk's current activation state during the processing of a
+ 	// request to de-/activate a chunk and its actual de-/activation. It does NOT indicate a pending
+ 	// delayed activation.
+-	private boolean shouldBeActive;
+-	private boolean active;
++	private volatile boolean shouldBeActive;
++	private volatile boolean active;
+ 	// TODO Use one task (or a small number of tasks) for all pending delayed chunk activations,
+ 	// instead of one task per chunk?
+-	private @Nullable ScheduledTask delayedActivationTask = null;
++	private volatile @Nullable ScheduledTask delayedActivationTask = null;
+ 
+ 	ChunkData(ChunkCoords chunkCoords) {
+ 		Validate.notNull(chunkCoords, "chunkCoords is null");
+ 		this.chunkCoords = chunkCoords;
+ 		// The chunk entry is initialized as active if the chunk is currently loaded:
+-		this.setActive(chunkCoords.isChunkLoaded());
++		this.setActive(!SchedulerUtils.isFolia() && chunkCoords.isChunkLoaded());
+ 	}
+ 
+ 	public ChunkCoords getChunkCoords() {
+@@ -50,11 +51,11 @@ final class ChunkData {
+ 		return (delayedActivationTask != null);
+ 	}
+ 
+-	void setDelayedActivationTask(@Nullable ScheduledTask delayedActivationTask) {
++	synchronized void setDelayedActivationTask(@Nullable ScheduledTask delayedActivationTask) {
+ 		this.delayedActivationTask = delayedActivationTask;
+ 	}
+ 
+-	void cancelDelayedActivation() {
++	synchronized void cancelDelayedActivation() {
+ 		if (delayedActivationTask != null) {
+ 			delayedActivationTask.cancel();
+ 			delayedActivationTask = null;
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/activation/ShopkeeperChunkActivator.java b/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/activation/ShopkeeperChunkActivator.java
+index ee2fd25c..76d3cff5 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/activation/ShopkeeperChunkActivator.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/activation/ShopkeeperChunkActivator.java
+@@ -5,10 +5,10 @@ import com.nisovin.shopkeepers.util.bukkit.SchedulerUtils;
+ import java.util.ArrayDeque;
+ import java.util.ArrayList;
+ import java.util.Collection;
+-import java.util.HashMap;
+ import java.util.List;
+ import java.util.Map;
+ import java.util.Queue;
++import java.util.concurrent.ConcurrentHashMap;
+ import java.util.function.Predicate;
+ 
+ import org.bukkit.Bukkit;
+@@ -61,23 +61,21 @@ public class ShopkeeperChunkActivator {
+ 	private static final Predicate<AbstractShopkeeper> SHOPKEEPER_IS_ACTIVE = AbstractShopkeeper::isActive;
+ 	private static final Predicate<AbstractShopkeeper> SHOPKEEPER_IS_INACTIVE = Unsafe.assertNonNull(SHOPKEEPER_IS_ACTIVE.negate());
+ 
+-	private static final Location sharedLocation = new Location(null, 0, 0, 0);
+-	private static final MutableChunkCoords sharedChunkCoords = new MutableChunkCoords();
+-
+ 	private final SKShopkeepersPlugin plugin;
+ 	private final SKShopkeeperRegistry shopkeeperRegistry;
+ 	private final ShopkeeperTicker shopkeeperTicker;
+ 	private final ShopkeeperSpawner shopkeeperSpawner;
+ 	private final ChunkActivationListener listener = new ChunkActivationListener(Unsafe.initialized(this));
+ 
+-	private final Map<ChunkCoords, ChunkData> chunks = new HashMap<>();
++	private final Map<ChunkCoords, ChunkData> chunks = new ConcurrentHashMap<>();
++
++	private static final class ActivationContext {
++		private boolean inProgress;
++		private final Queue<ChunkData> deferred = new ArrayDeque<>();
++	}
+ 
+-	private boolean chunkActivationInProgress = false;
+-	// This does not consider pending delayed chunk activation tasks, but only tracks actual
+-	// activation requests while another chunk activation is in progress. The queue is expected to
+-	// usually not contain many elements, so removing elements from the middle of the ArrayDeque
+-	// should be sufficiently fast.
+-	private final Queue<ChunkData> deferredChunkActivations = new ArrayDeque<>();
++	private final ThreadLocal<ActivationContext> activationContext =
++			ThreadLocal.withInitial(ActivationContext::new);
+ 
+ 	private final Timer chunkActivationTimings = new Timer();
+ 	private int immediateChunkActivationRadius;
+@@ -119,23 +117,18 @@ public class ShopkeeperChunkActivator {
+ 			Log.warning("Some chunk entries were not properly removed from the chunk activator!");
+ 			chunks.clear();
+ 		}
+-		if (!deferredChunkActivations.isEmpty()) {
+-			Log.warning("Some deferred chunk activations were not properly removed from the chunk activator!");
+-			deferredChunkActivations.clear();
+-		}
++		activationContext.remove();
+ 	}
+ 
+ 	// DATA
+ 
+ 	private @Nullable ChunkData getChunkData(Chunk chunk) {
+ 		assert chunk != null;
+-		sharedChunkCoords.set(chunk);
+-		return this.getChunkData(sharedChunkCoords);
++		return this.getChunkData(chunk.getWorld().getName(), chunk.getX(), chunk.getZ());
+ 	}
+ 
+ 	private @Nullable ChunkData getChunkData(String worldName, int chunkX, int chunkZ) {
+-		sharedChunkCoords.set(worldName, chunkX, chunkZ);
+-		return this.getChunkData(sharedChunkCoords);
++		return chunks.get(new ChunkCoords(worldName, chunkX, chunkZ));
+ 	}
+ 
+ 	// Returns null if there is no data for the specified chunk, i.e. if there are no shopkeepers in
+@@ -189,7 +182,24 @@ public class ShopkeeperChunkActivator {
+ 		assert shopkeeper != null;
+ 		assert !shopkeeper.isVirtual();
+ 		ChunkCoords chunkCoords = Unsafe.assertNonNull(shopkeeper.getLastChunkCoords());
+-		ChunkData chunkData = Unsafe.assertNonNull(this.getChunkData(chunkCoords));
++		ChunkData chunkData = this.getChunkData(chunkCoords);
++		if (chunkData == null) return;
++		if (SchedulerUtils.isFolia()) {
++			this.runInChunk(chunkCoords, () -> {
++				if (!shopkeeper.isValid() || !chunkCoords.equals(shopkeeper.getLastChunkCoords())
++						|| chunks.get(chunkCoords) != chunkData) return;
++
++				if (!chunkCoords.isChunkLoaded()) {
++					this.deactivateShopkeeper(shopkeeper);
++				} else if (chunkData.isActive()) {
++					this.activateShopkeeper(shopkeeper);
++				} else {
++					this.activateChunk(chunkData);
++				}
++			});
++			return;
++		}
++
+ 		if (chunkData.isActive()) {
+ 			this.activateShopkeeper(shopkeeper);
+ 		} else {
+@@ -197,6 +207,22 @@ public class ShopkeeperChunkActivator {
+ 		}
+ 	}
+ 
++	private void runInChunk(ChunkCoords chunkCoords, Runnable action) {
++		var location = chunkLocation(chunkCoords);
++		if (location == null) return;
++		if (SchedulerUtils.owns(location)) {
++			action.run();
++		} else {
++			SchedulerUtils.runAtOrOmit(plugin, location, action);
++		}
++	}
++
++	private static @Nullable Location chunkLocation(ChunkCoords chunkCoords) {
++		var world = chunkCoords.getWorld();
++		return world == null ? null : new Location(world,
++				chunkCoords.getChunkX() << 4, 0, chunkCoords.getChunkZ() << 4);
++	}
++
+ 	private void activateShopkeeper(AbstractShopkeeper shopkeeper) {
+ 		assert shopkeeper != null;
+ 		assert !shopkeeper.isVirtual();
+@@ -247,6 +273,21 @@ public class ShopkeeperChunkActivator {
+ 		assert shopkeeper != null && oldChunkCoords != null;
+ 		assert !shopkeeper.isVirtual();
+ 
++		if (SchedulerUtils.isFolia()) {
++			var destination = shopkeeper.getLastChunkCoords();
++			if (destination == null) return;
++			runInChunk(destination, () -> {
++				if (shopkeeper.isValid() && destination.equals(shopkeeper.getLastChunkCoords())) {
++					this.updateMovedShopkeeper(shopkeeper, oldChunkCoords);
++				}
++			});
++			return;
++		}
++
++		this.updateMovedShopkeeper(shopkeeper, oldChunkCoords);
++	}
++
++	private void updateMovedShopkeeper(AbstractShopkeeper shopkeeper, ChunkCoords oldChunkCoords) {
+ 		// If necessary, update the shopkeeper's activation state:
+ 		boolean oldActivationState = shopkeeper.isActive();
+ 		this.checkShopkeeperActivation(shopkeeper);
+@@ -305,25 +346,27 @@ public class ShopkeeperChunkActivator {
+ 
+ 		void start() {
+ 			assert !chunkData.isActive() && !chunkData.isActivationDelayed();
+-			ScheduledTask task = SchedulerUtils.runTaskLaterOrOmit(
+-					plugin,
+-					this,
+-					CHUNK_ACTIVATION_DELAY_TICKS
++			var location = chunkLocation(chunkData.getChunkCoords());
++			if (location == null) return;
++			ScheduledTask task = SchedulerUtils.runAtLaterOrOmit(
++					plugin, location, this, CHUNK_ACTIVATION_DELAY_TICKS
+ 			);
+ 			chunkData.setDelayedActivationTask(task);
+ 		}
+ 
+ 		@Override
+ 		public void run() {
+-			assert chunkData.getChunkCoords().isChunkLoaded(); // We stop the task on chunk unloads
+ 			chunkData.setDelayedActivationTask(null);
+-			activateChunk(chunkData);
++			var chunk = chunkData.getChunkCoords();
++			if (chunks.get(chunk) == chunkData && chunk.isChunkLoaded()) {
++				activateChunk(chunkData);
++			}
+ 		}
+ 	}
+ 
+ 	void activatePendingNearbyChunksDelayed(Player player) {
+ 		assert player != null;
+-		SchedulerUtils.runTaskOrOmit(plugin, new ActivatePendingNearbyChunksTask(player));
++		SchedulerUtils.runForEntityOrOmit(plugin, player, new ActivatePendingNearbyChunksTask(player));
+ 	}
+ 
+ 	private class ActivatePendingNearbyChunksTask implements Runnable {
+@@ -345,10 +388,9 @@ public class ShopkeeperChunkActivator {
+ 	// Activates nearby chunks if they are currently pending a delayed activation:
+ 	private void activatePendingNearbyChunks(Player player) {
+ 		World world = player.getWorld();
+-		Location location = Unsafe.assertNonNull(player.getLocation(sharedLocation));
++		Location location = Unsafe.assertNonNull(player.getLocation());
+ 		int chunkX = ChunkCoords.fromBlock(location.getBlockX());
+ 		int chunkZ = ChunkCoords.fromBlock(location.getBlockZ());
+-		sharedLocation.setWorld(null); // Reset
+ 		this.activatePendingNearbyChunks(world, chunkX, chunkZ, immediateChunkActivationRadius);
+ 	}
+ 
+@@ -372,14 +414,20 @@ public class ShopkeeperChunkActivator {
+ 
+ 				// Activate the chunk if it is currently pending a delayed activation:
+ 				if (chunkData.isActivationDelayed()) {
+-					this.activateChunk(chunkData);
++					this.runInChunk(chunkData.getChunkCoords(), () -> {
++						var coords = chunkData.getChunkCoords();
++						if (chunks.get(coords) == chunkData && chunkData.isActivationDelayed()
++								&& coords.isChunkLoaded()) {
++							this.activateChunk(chunkData);
++						}
++					});
+ 				}
+ 			}
+ 		}
+ 	}
+ 
+ 	private boolean isActivationDeferred(ChunkData chunkData) {
+-		return deferredChunkActivations.contains(chunkData);
++		return activationContext.get().deferred.contains(chunkData);
+ 	}
+ 
+ 	// This also reset's the chunk's 'should-be-active' state.
+@@ -389,7 +437,7 @@ public class ShopkeeperChunkActivator {
+ 		// it is not pending a deferred activation.
+ 		if (chunkData.isShouldBeActive()) {
+ 			chunkData.setShouldBeActive(false);
+-			deferredChunkActivations.remove(chunkData);
++			activationContext.get().deferred.remove(chunkData);
+ 		}
+ 	}
+ 
+@@ -414,11 +462,11 @@ public class ShopkeeperChunkActivator {
+ 		chunkData.cancelDelayedActivation(); // Cancel any pending delayed activation
+ 
+ 		ChunkCoords chunkCoords = chunkData.getChunkCoords();
+-		if (chunkActivationInProgress) {
++		if (activationContext.get().inProgress) {
+ 			if (oldShouldBeActive) {
+ 				// The chunk is already about to be activated.
+ 				// Note: This does not necessarily indicate that the chunk is inside the
+-				// deferredChunkActivations queue (e.g. when multiple chunks are activated in a
++				// deferred activation queue (e.g. when multiple chunks are activated in a
+ 				// single batch, they are all marked as 'should-be-active', but not added to the
+ 				// deferred chunk activations queue).
+ 				Log.debug(DebugOptions.shopkeeperActivation,
+@@ -431,15 +479,15 @@ public class ShopkeeperChunkActivator {
+ 			Log.debug(DebugOptions.shopkeeperActivation,
+ 					() -> "Another chunk activation is already in progress. "
+ 							+ "Deferring activation of chunk " + chunkCoords);
+-			deferredChunkActivations.add(chunkData);
++			activationContext.get().deferred.add(chunkData);
+ 			return;
+ 		}
+ 		// Deferred chunk activations can only be observed while another chunk activation is already
+ 		// in progress.
+ 		assert !this.isActivationDeferred(chunkData);
+ 
+-		chunkActivationInProgress = true;
+-		chunkActivationTimings.start();
++		activationContext.get().inProgress = true;
++		long started = System.nanoTime();
+ 
+ 		// Get the chunk shopkeepers:
+ 		Collection<? extends AbstractShopkeeper> shopkeepers = shopkeeperRegistry.getShopkeepersInChunkSnapshot(chunkCoords);
+@@ -491,8 +539,8 @@ public class ShopkeeperChunkActivator {
+ 					false
+ 			);
+ 		} finally {
+-			chunkActivationTimings.stop();
+-			chunkActivationInProgress = false;
++			chunkActivationTimings.recordNanos(System.nanoTime() - started);
++			activationContext.get().inProgress = false;
+ 
+ 			// Process the deferred chunk activations:
+ 			this.processDeferredChunkActivations();
+@@ -501,10 +549,12 @@ public class ShopkeeperChunkActivator {
+ 
+ 	private void processDeferredChunkActivations() {
+ 		ChunkData chunkData;
+-		while ((chunkData = deferredChunkActivations.poll()) != null) {
++		while ((chunkData = activationContext.get().deferred.poll()) != null) {
+ 			// The chunk is removed from the queue when it is deactivated:
+-			assert chunkData.isShouldBeActive();
+-			this.activateChunk(chunkData);
++			var chunk = chunkData.getChunkCoords();
++			if (chunks.get(chunk) == chunkData && chunkData.isShouldBeActive() && chunk.isChunkLoaded()) {
++				this.activateChunk(chunkData);
++			}
+ 		}
+ 	}
+ 
+@@ -620,6 +670,19 @@ public class ShopkeeperChunkActivator {
+ 				shopkeeperRegistry.getShopkeepersByChunks(worldName).keySet()
+ 		);
+ 
++		if (SchedulerUtils.isFolia()) {
++			for (ChunkCoords chunk : chunks) {
++				if (!chunk.isChunkLoaded()) continue;
++				this.runInChunk(chunk, () -> {
++					var data = this.getChunkData(chunk);
++					if (data != null && chunk.isChunkLoaded() && !data.isActive()) {
++						this.activateChunk(data);
++					}
++				});
++			}
++			return;
++		}
++
+ 		// First, mark the chunks as 'should-be-active':
+ 		chunks.forEach(chunkCoords -> {
+ 			ChunkData chunkData = Unsafe.assertNonNull(this.getChunkData(chunkCoords));
+@@ -671,6 +734,16 @@ public class ShopkeeperChunkActivator {
+ 				shopkeeperRegistry.getShopkeepersByChunks(worldName).keySet()
+ 		);
+ 
++		if (SchedulerUtils.isFolia()) {
++			for (ChunkCoords chunk : chunks) {
++				this.runInChunk(chunk, () -> {
++					var data = this.getChunkData(chunk);
++					if (data != null) this.deactivateChunk(data);
++				});
++			}
++			return;
++		}
++
+ 		// First, mark the chunks as 'should-be-inactive':
+ 		chunks.forEach(chunkCoords -> {
+ 			ChunkData chunkData = Unsafe.assertNonNull(this.getChunkData(chunkCoords));
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/player/PlayerShopTradingView.java b/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/player/PlayerShopTradingView.java
+index b32b50e9..68b9e096 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/player/PlayerShopTradingView.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/player/PlayerShopTradingView.java
+@@ -11,6 +11,7 @@ import org.checkerframework.checker.nullness.qual.Nullable;
+ import com.nisovin.shopkeepers.api.ShopkeepersPlugin;
+ import com.nisovin.shopkeepers.api.internal.util.Unsafe;
+ import com.nisovin.shopkeepers.config.Settings;
++import com.nisovin.shopkeepers.container.SKShopContainer;
+ import com.nisovin.shopkeepers.lang.Messages;
+ import com.nisovin.shopkeepers.ui.lib.UIState;
+ import com.nisovin.shopkeepers.ui.trading.Trade;
+@@ -60,10 +61,16 @@ public class PlayerShopTradingView extends TradingView {
+ 
+ 	@Override
+ 	protected boolean prepareTrade(Trade trade) {
+-		if (!super.prepareTrade(trade)) return false;
+-
+ 		var shopkeeper = this.getShopkeeperNonNull();
+ 		Player tradingPlayer = trade.getTradingPlayer();
++		// A trade updates the player and all shop inventories in one region tick. Do not
++		// mutate any inventory if that cannot be done without crossing a region boundary.
++		if (shopkeeper.getContainers().stream().anyMatch(c -> !SKShopContainer.canAccessInventory(c))) {
++			TextUtils.sendMessage(tradingPlayer, Messages.cannotTradeContainerRegionUnavailable);
++			return false;
++		}
++
++		if (!super.prepareTrade(trade)) return false;
+ 
+ 		// No trading with own shops:
+ 		// This setting also applies to other shop members.
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/player/trade/TradingPlayerShopEditorView.java b/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/player/trade/TradingPlayerShopEditorView.java
+index 426c0c87..f0b1b0a4 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/player/trade/TradingPlayerShopEditorView.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/player/trade/TradingPlayerShopEditorView.java
+@@ -96,7 +96,7 @@ public class TradingPlayerShopEditorView extends PlayerShopEditorView {
+ 		cursorClone.setAmount(1);
+ 		// Replace placeholder item, if this is one:
+ 		ItemStack cursorFinal = PlaceholderItems.replace(cursorClone);
+-		SchedulerUtils.runTaskOrOmit(ShopkeepersPlugin.getInstance(), () -> {
++		SchedulerUtils.runForEntityOrOmit(ShopkeepersPlugin.getInstance(), view.getPlayer(), () -> {
+ 			if (view.getPlayer().getOpenInventory() != view) return;
+ 
+ 			Inventory inventory = view.getTopInventory();
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/registry/ChunkShopkeepers.java b/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/registry/ChunkShopkeepers.java
+index 8b300c78..c2bcb5af 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/registry/ChunkShopkeepers.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/registry/ChunkShopkeepers.java
+@@ -1,11 +1,9 @@
+ package com.nisovin.shopkeepers.shopkeeper.registry;
+ 
+-import java.util.ArrayList;
+ import java.util.Collections;
+ import java.util.ConcurrentModificationException;
+ import java.util.List;
+-
+-import org.checkerframework.checker.nullness.qual.Nullable;
++import java.util.concurrent.CopyOnWriteArrayList;
+ 
+ import com.nisovin.shopkeepers.api.util.ChunkCoords;
+ import com.nisovin.shopkeepers.shopkeeper.AbstractShopkeeper;
+@@ -16,10 +14,8 @@ final class ChunkShopkeepers {
+ 	private final ChunkCoords chunkCoords;
+ 	// List instead of Set or Map: We don't expect there to be excessive amounts of shopkeepers
+ 	// inside a single chunk, so removal from the list should be sufficiently fast.
+-	private final List<AbstractShopkeeper> shopkeepers = new ArrayList<>();
++	private final List<AbstractShopkeeper> shopkeepers = new CopyOnWriteArrayList<>();
+ 	private final List<? extends AbstractShopkeeper> shopkeepersView = Collections.unmodifiableList(shopkeepers);
+-	// Unmodifiable:
+-	private @Nullable List<? extends AbstractShopkeeper> shopkeepersSnapshot = null;
+ 
+ 	ChunkShopkeepers(ChunkCoords chunkCoords) {
+ 		Validate.notNull(chunkCoords, "chunkCoords is null");
+@@ -37,7 +33,6 @@ final class ChunkShopkeepers {
+ 		assert !this.getShopkeepers().contains(shopkeeper);
+ 		shopkeepers.add(shopkeeper);
+ 		shopkeeper.setLastChunkCoords(chunkCoords);
+-		shopkeepersSnapshot = null; // Reset snapshot
+ 	}
+ 
+ 	void removeShopkeeper(AbstractShopkeeper shopkeeper) {
+@@ -46,7 +41,6 @@ final class ChunkShopkeepers {
+ 		assert this.getShopkeepers().contains(shopkeeper);
+ 		shopkeepers.remove(shopkeeper);
+ 		shopkeeper.setLastChunkCoords(null);
+-		shopkeepersSnapshot = null; // Reset snapshot
+ 	}
+ 
+ 	// QUERIES
+@@ -60,17 +54,11 @@ final class ChunkShopkeepers {
+ 	 * without the risk of encountering a {@link ConcurrentModificationException} if the shopkeepers
+ 	 * of this chunk are modified during the iteration. Any such modifications are not reflected by
+ 	 * the returned snapshot.
+-	 * <p>
+-	 * As long as the shopkeepers of this chunk are not modified, this may reuse a previously
+-	 * created snapshot.
++
+ 	 * 
+ 	 * @return an unmodifiable snapshot of the chunk's shopkeepers, not <code>null</code>
+ 	 */
+ 	public List<? extends AbstractShopkeeper> getShopkeepersSnapshot() {
+-		if (shopkeepersSnapshot == null) {
+-			shopkeepersSnapshot = Collections.unmodifiableList(new ArrayList<>(shopkeepers));
+-		}
+-		assert shopkeepersSnapshot != null;
+-		return shopkeepersSnapshot;
++		return List.copyOf(shopkeepers);
+ 	}
+ }
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/registry/SKShopkeeperRegistry.java b/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/registry/SKShopkeeperRegistry.java
+index 1e2106f5..d8fec793 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/registry/SKShopkeeperRegistry.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/registry/SKShopkeeperRegistry.java
+@@ -4,14 +4,13 @@ import java.util.AbstractSet;
+ import java.util.ArrayList;
+ import java.util.Collection;
+ import java.util.Collections;
+-import java.util.HashMap;
+ import java.util.Iterator;
+-import java.util.LinkedHashMap;
+-import java.util.LinkedHashSet;
+ import java.util.List;
+ import java.util.Map;
+ import java.util.Set;
+ import java.util.UUID;
++import java.util.concurrent.ConcurrentHashMap;
++import java.util.concurrent.atomic.AtomicInteger;
+ import java.util.stream.Stream;
+ 
+ import org.bukkit.Bukkit;
+@@ -45,6 +44,7 @@ import com.nisovin.shopkeepers.shopobjects.block.BlockShopObjectIds;
+ import com.nisovin.shopkeepers.shopobjects.entity.EntityShopObjectIds;
+ import com.nisovin.shopkeepers.storage.SKShopkeeperStorage;
+ import com.nisovin.shopkeepers.util.bukkit.LocationUtils;
++import com.nisovin.shopkeepers.util.bukkit.SchedulerUtils;
+ import com.nisovin.shopkeepers.util.bukkit.TextUtils;
+ import com.nisovin.shopkeepers.util.data.serialization.InvalidDataException;
+ import com.nisovin.shopkeepers.util.java.StringUtils;
+@@ -56,16 +56,16 @@ public class SKShopkeeperRegistry implements ShopkeeperRegistry {
+ 	private final SKShopkeepersPlugin plugin;
+ 
+ 	// All shopkeepers:
+-	private final Map<UUID, AbstractShopkeeper> shopkeepersByUUID = new LinkedHashMap<>();
++	private final Map<UUID, AbstractShopkeeper> shopkeepersByUUID = new ConcurrentHashMap<>();
+ 	private final Collection<? extends AbstractShopkeeper> allShopkeepersView = Collections.unmodifiableCollection(shopkeepersByUUID.values());
+-	private final Map<Integer, AbstractShopkeeper> shopkeepersById = new HashMap<>();
++	private final Map<Integer, AbstractShopkeeper> shopkeepersById = new ConcurrentHashMap<>();
+ 
+ 	// TODO Shopkeepers by name TreeMap to speedup name lookups and prefix matching?
+ 	// TODO TreeMaps for shopkeeper owners by name and uuid to speedup prefix matching?
+ 
+ 	// Virtual shopkeepers:
+ 	// Set: Allows for fast removal.
+-	private final Set<AbstractShopkeeper> virtualShopkeepers = new LinkedHashSet<>();
++	private final Set<AbstractShopkeeper> virtualShopkeepers = ConcurrentHashMap.newKeySet();
+ 	private final Collection<? extends AbstractShopkeeper> virtualShopkeepersView = Collections.unmodifiableCollection(virtualShopkeepers);
+ 
+ 	private final ShopkeeperChunkMap chunkMap;
+@@ -111,7 +111,7 @@ public class SKShopkeeperRegistry implements ShopkeeperRegistry {
+ 	};
+ 
+ 	// Player shopkeepers:
+-	private int playerShopCount = 0;
++	private final AtomicInteger playerShopCount = new AtomicInteger();
+ 	// Note: Already unmodifiable.
+ 	private final Set<? extends AbstractPlayerShopkeeper> allPlayerShopkeepersView = new AbstractSet<AbstractPlayerShopkeeper>() {
+ 		@Override
+@@ -127,7 +127,7 @@ public class SKShopkeeperRegistry implements ShopkeeperRegistry {
+ 
+ 		@Override
+ 		public int size() {
+-			return playerShopCount;
++			return playerShopCount.get();
+ 		}
+ 	};
+ 
+@@ -174,12 +174,12 @@ public class SKShopkeeperRegistry implements ShopkeeperRegistry {
+ 
+ 	private void ensureEmpty() {
+ 		if (!shopkeepersByUUID.isEmpty() || !shopkeepersById.isEmpty()
+-				|| !virtualShopkeepers.isEmpty() || playerShopCount != 0) {
++				|| !virtualShopkeepers.isEmpty() || playerShopCount.get() != 0) {
+ 			Log.warning("Some shopkeepers were not properly unregistered!");
+ 			shopkeepersByUUID.clear();
+ 			shopkeepersById.clear();
+ 			virtualShopkeepers.clear();
+-			playerShopCount = 0;
++			playerShopCount.set(0);
+ 		}
+ 		chunkMap.ensureEmpty();
+ 	}
+@@ -210,23 +210,21 @@ public class SKShopkeeperRegistry implements ShopkeeperRegistry {
+ 		AbstractShopType<?> abstractShopType = (AbstractShopType<?>) shopType;
+ 
+ 		SKShopkeeperStorage shopkeeperStorage = this.getShopkeeperStorage();
+-		int id = shopkeeperStorage.getNextShopkeeperId();
+-
+-		AbstractShopkeeper shopkeeper = abstractShopType.createShopkeeper(id, creationData);
+-		assert shopkeeper != null;
+-
+-		// Validate shopkeeper ids:
++		int id = shopkeeperStorage.reserveShopkeeperId();
+ 		try {
+-			this.validateUnusedShopkeeperIds(shopkeeper);
+-		} catch (RuntimeException e) {
+-			throw new ShopkeeperCreateException(e.getMessage(), e);
+-		}
+-
+-		// Success:
++			AbstractShopkeeper shopkeeper = abstractShopType.createShopkeeper(id, creationData);
++			assert shopkeeper != null;
++			try {
++				this.validateUnusedShopkeeperIds(shopkeeper);
++			} catch (RuntimeException e) {
++				throw new ShopkeeperCreateException(e.getMessage(), e);
++			}
+ 
+-		// Add the shopkeeper to the registry and spawn it:
+-		this.addShopkeeper(shopkeeper, ShopkeeperAddedEvent.Cause.CREATED);
+-		return shopkeeper;
++			this.addShopkeeper(shopkeeper, ShopkeeperAddedEvent.Cause.CREATED);
++			return shopkeeper;
++		} finally {
++			shopkeeperStorage.releaseShopkeeperId(id);
++		}
+ 	}
+ 
+ 	/**
+@@ -302,7 +300,7 @@ public class SKShopkeeperRegistry implements ShopkeeperRegistry {
+ 
+ 		// Update player shop count:
+ 		if (shopkeeper instanceof PlayerShopkeeper) {
+-			playerShopCount++;
++			playerShopCount.incrementAndGet();
+ 		}
+ 
+ 		// Log a warning if either the shop type or the shop object type is disabled. The shopkeeper
+@@ -327,8 +325,8 @@ public class SKShopkeeperRegistry implements ShopkeeperRegistry {
+ 
+ 		// Call event:
+ 		Bukkit.getPluginManager().callEvent(new ShopkeeperAddedEvent(shopkeeper, cause));
+-		if (!shopkeeper.isValid()) {
+-			// The shopkeeper has already been removed again.
++		if (!shopkeeper.isValid() || shopkeeper.isVirtual()) {
++			// The shopkeeper was removed, or does not have a chunk to activate.
+ 			return;
+ 		}
+ 
+@@ -357,7 +355,7 @@ public class SKShopkeeperRegistry implements ShopkeeperRegistry {
+ 		shopkeeper.abortUISessionsDelayed();
+ 
+ 		// If necessary, deactivate the shopkeeper (stop ticking, despawn, etc.):
+-		chunkActivator.deactivateShopkeeper(shopkeeper);
++		if (!shopkeeper.isVirtual()) chunkActivator.deactivateShopkeeper(shopkeeper);
+ 
+ 		// Inform shopkeeper:
+ 		// If the shop object handles spawning itself, this is expected to unregister any currently
+@@ -385,7 +383,7 @@ public class SKShopkeeperRegistry implements ShopkeeperRegistry {
+ 
+ 		// Update player shop count:
+ 		if (shopkeeper instanceof PlayerShopkeeper) {
+-			playerShopCount--;
++			playerShopCount.decrementAndGet();
+ 		}
+ 
+ 		if (cause == ShopkeeperRemoveEvent.Cause.DELETE) {
+@@ -431,6 +429,17 @@ public class SKShopkeeperRegistry implements ShopkeeperRegistry {
+ 	public void deleteShopkeeper(AbstractShopkeeper shopkeeper) {
+ 		Validate.notNull(shopkeeper, "shopkeeper is null");
+ 		Validate.isTrue(shopkeeper.isValid(), "shopkeeper is invalid");
++		var location = shopkeeper.getLocation();
++		if (location != null && !SchedulerUtils.owns(location)) {
++			SchedulerUtils.runAtOrOmit(plugin, location, () -> {
++				if (shopkeeper.isValid()) {
++					this.deleteShopkeeper(shopkeeper);
++					this.getShopkeeperStorage().saveDelayed();
++				}
++			});
++			return;
++		}
++
+ 		this.removeShopkeeper(shopkeeper, ShopkeeperRemoveEvent.Cause.DELETE);
+ 	}
+ 
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/registry/ShopObjectRegistry.java b/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/registry/ShopObjectRegistry.java
+index f2e03f64..81de9837 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/registry/ShopObjectRegistry.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/registry/ShopObjectRegistry.java
+@@ -1,8 +1,8 @@
+ package com.nisovin.shopkeepers.shopkeeper.registry;
+ 
+-import java.util.HashMap;
+ import java.util.Map;
+ import java.util.Objects;
++import java.util.concurrent.ConcurrentHashMap;
+ 
+ import org.checkerframework.checker.nullness.qual.Nullable;
+ 
+@@ -23,7 +23,7 @@ public class ShopObjectRegistry {
+ 	// has been activated.
+ 	// Since some types of shop objects may handle their spawning themselves, shop objects might
+ 	// already be spawned before their chunk is activated.
+-	private final Map<Object, AbstractShopkeeper> shopkeepersByObjectId = new HashMap<>();
++	private final Map<Object, AbstractShopkeeper> shopkeepersByObjectId = new ConcurrentHashMap<>();
+ 
+ 	ShopObjectRegistry() {
+ 	}
+@@ -124,7 +124,7 @@ public class ShopObjectRegistry {
+ 		Log.debug(DebugOptions.shopkeeperActivation, () -> shopkeeper.getLogPrefix()
+ 				+ "Unregistering object with id '" + objectId + "'.");
+ 		assert shopkeepersByObjectId.get(objectId) == shopkeeper;
+-		shopkeepersByObjectId.remove(objectId);
++		shopkeepersByObjectId.remove(objectId, shopkeeper);
+ 		shopObject.setLastId(null);
+ 	}
+ }
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/registry/ShopkeeperChunkMap.java b/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/registry/ShopkeeperChunkMap.java
+index e0bef6ef..df717758 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/registry/ShopkeeperChunkMap.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/registry/ShopkeeperChunkMap.java
+@@ -2,9 +2,9 @@ package com.nisovin.shopkeepers.shopkeeper.registry;
+ 
+ import java.util.Collection;
+ import java.util.Collections;
+-import java.util.LinkedHashMap;
+ import java.util.Map;
+ import java.util.Set;
++import java.util.concurrent.ConcurrentHashMap;
+ 
+ import org.checkerframework.checker.nullness.qual.Nullable;
+ 
+@@ -52,7 +52,7 @@ class ShopkeeperChunkMap {
+ 	}
+ 
+ 	// By world name:
+-	private final Map<String, WorldShopkeepers> shopkeepersByWorld = new LinkedHashMap<>();
++	private final Map<String, WorldShopkeepers> shopkeepersByWorld = new ConcurrentHashMap<>();
+ 	private final Set<String> shopkeeperWorldsView = Collections.unmodifiableSet(shopkeepersByWorld.keySet());
+ 
+ 	private final ChangeListener changeListener; // Not null
+@@ -83,7 +83,7 @@ class ShopkeeperChunkMap {
+ 	}
+ 
+ 	// Only called for non-virtual shopkeepers.
+-	ChunkShopkeepers addShopkeeper(AbstractShopkeeper shopkeeper) {
++	synchronized ChunkShopkeepers addShopkeeper(AbstractShopkeeper shopkeeper) {
+ 		assert shopkeeper != null && !shopkeeper.isVirtual();
+ 		assert shopkeeper.getLastChunkCoords() == null;
+ 		String worldName = Unsafe.assertNonNull(shopkeeper.getWorldName());
+@@ -109,7 +109,7 @@ class ShopkeeperChunkMap {
+ 
+ 	// Only called for non-virtual shopkeepers.
+ 	@Nullable
+-	ChunkShopkeepers removeShopkeeper(AbstractShopkeeper shopkeeper) {
++	synchronized ChunkShopkeepers removeShopkeeper(AbstractShopkeeper shopkeeper) {
+ 		return this.removeShopkeeper(shopkeeper, false);
+ 	}
+ 
+@@ -144,7 +144,7 @@ class ShopkeeperChunkMap {
+ 	// Updates the shopkeeper's location inside the chunk map, moving it from its previous chunk to
+ 	// its current chunk.
+ 	// Returns true if the shopkeeper was moved to a different chunk.
+-	boolean moveShopkeeper(AbstractShopkeeper shopkeeper) {
++	synchronized boolean moveShopkeeper(AbstractShopkeeper shopkeeper) {
+ 		assert shopkeeper != null;
+ 		ChunkCoords oldChunk = Unsafe.assertNonNull(shopkeeper.getLastChunkCoords());
+ 		ChunkCoords newChunk = Unsafe.assertNonNull(shopkeeper.getChunkCoords());
+@@ -161,7 +161,7 @@ class ShopkeeperChunkMap {
+ 		return true;
+ 	}
+ 
+-	void ensureEmpty() {
++	synchronized void ensureEmpty() {
+ 		if (!shopkeepersByWorld.isEmpty()) {
+ 			Log.warning("Some shopkeepers were not properly removed from the chunk map!");
+ 			shopkeepersByWorld.clear();
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/registry/WorldShopkeepers.java b/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/registry/WorldShopkeepers.java
+index 939c77b5..08ba9773 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/registry/WorldShopkeepers.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/registry/WorldShopkeepers.java
+@@ -3,12 +3,11 @@ package com.nisovin.shopkeepers.shopkeeper.registry;
+ import java.util.AbstractSet;
+ import java.util.Collection;
+ import java.util.Collections;
+-import java.util.HashMap;
+ import java.util.Iterator;
+-import java.util.LinkedHashMap;
+ import java.util.List;
+ import java.util.Map;
+ import java.util.Set;
++import java.util.concurrent.ConcurrentHashMap;
+ 
+ import org.checkerframework.checker.nullness.qual.Nullable;
+ 
+@@ -20,12 +19,12 @@ import com.nisovin.shopkeepers.util.java.Validate;
+ final class WorldShopkeepers {
+ 
+ 	private final String worldName;
+-	private final Map<ChunkCoords, ChunkShopkeepers> shopkeepersByChunk = new HashMap<>();
++	private final Map<ChunkCoords, ChunkShopkeepers> shopkeepersByChunk = new ConcurrentHashMap<>();
+ 	// Unmodifiable entries:
+-	private final Map<ChunkCoords, List<? extends AbstractShopkeeper>> shopkeeperViewsByChunk = new LinkedHashMap<>();
++	private final Map<ChunkCoords, List<? extends AbstractShopkeeper>> shopkeeperViewsByChunk = new ConcurrentHashMap<>();
+ 	// Unmodifiable map with unmodifiable entries:
+ 	private final Map<ChunkCoords, List<? extends AbstractShopkeeper>> shopkeepersByChunkView = Collections.unmodifiableMap(shopkeeperViewsByChunk);
+-	private int shopkeeperCount = 0;
++	private volatile int shopkeeperCount = 0;
+ 
+ 	// Note: Already unmodifiable.
+ 	private final Set<? extends AbstractShopkeeper> shopkeepersView = new AbstractSet<AbstractShopkeeper>() {
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/spawning/ShopkeeperSpawnQueue.java b/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/spawning/ShopkeeperSpawnQueue.java
+index bd2da6e8..29f863b5 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/spawning/ShopkeeperSpawnQueue.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/spawning/ShopkeeperSpawnQueue.java
+@@ -1,12 +1,17 @@
+ package com.nisovin.shopkeepers.shopkeeper.spawning;
+ 
++import java.util.Map;
++import java.util.concurrent.ConcurrentHashMap;
+ import java.util.function.Consumer;
+ 
++import org.bukkit.Location;
+ import org.bukkit.plugin.Plugin;
+ 
+ import com.nisovin.shopkeepers.shopkeeper.AbstractShopkeeper;
+ import com.nisovin.shopkeepers.shopkeeper.spawning.ShopkeeperSpawnState.State;
+ import com.nisovin.shopkeepers.shopobjects.AbstractShopObject;
++import com.nisovin.shopkeepers.api.util.ChunkCoords;
++import com.nisovin.shopkeepers.util.bukkit.SchedulerUtils;
+ import com.nisovin.shopkeepers.util.java.Validate;
+ import com.nisovin.shopkeepers.util.taskqueue.TaskQueue;
+ 
+@@ -21,7 +26,7 @@ import com.nisovin.shopkeepers.util.taskqueue.TaskQueue;
+  * use {@link AbstractShopObject#isSpawningScheduled()} to check if they are currently still pending
+  * to be spawned.
+  */
+-public class ShopkeeperSpawnQueue extends TaskQueue<AbstractShopkeeper> {
++public class ShopkeeperSpawnQueue extends TaskQueue<ShopkeeperSpawnQueue.PendingSpawn> {
+ 
+ 	// With this configuration we can spawn around 40 shopkeepers per second.
+ 	// A more frequently running task has a higher general overhead.
+@@ -30,71 +35,87 @@ public class ShopkeeperSpawnQueue extends TaskQueue<AbstractShopkeeper> {
+ 	// between 0.05-0.25ms, with an average of around 0.1ms.
+ 	private static final int SPAWNS_PER_EXECUTION = 6;
+ 
++
++	// The queued identity must survive the hand-off from the global queue to the owning region.
++	static final class PendingSpawn {
++		private final AbstractShopkeeper shopkeeper;
++		private final ChunkCoords chunk;
++		private final Location location;
++
++		PendingSpawn(AbstractShopkeeper shopkeeper, ChunkCoords chunk, Location location) {
++			this.shopkeeper = shopkeeper;
++			this.chunk = chunk;
++			this.location = location;
++		}
++	}
++
++	private final Plugin plugin;
+ 	private final Consumer<? super AbstractShopkeeper> spawner;
++	private final Map<AbstractShopkeeper, PendingSpawn> requests = new ConcurrentHashMap<>();
+ 
+ 	ShopkeeperSpawnQueue(Plugin plugin, Consumer<? super AbstractShopkeeper> spawner) {
+ 		super(plugin, SPAWN_TASK_PERIOD_TICKS, SPAWNS_PER_EXECUTION);
+ 		Validate.notNull(spawner, "spawner is null");
++		this.plugin = plugin;
+ 		this.spawner = spawner;
+ 	}
+ 
+-	private static class SpawnerTask implements Runnable {
+-
+-		private final Runnable parentTask;
++	void enqueue(AbstractShopkeeper shopkeeper) {
++		var location = shopkeeper.getLocation();
++		var chunk = shopkeeper.getChunkCoords();
++		if (location == null || chunk == null) return;
+ 
+-		SpawnerTask(Runnable parentTask) {
+-			assert parentTask != null;
+-			this.parentTask = parentTask;
+-		}
+-
+-		@Override
+-		public void run() {
+-			parentTask.run();
+-		}
++		var request = new PendingSpawn(shopkeeper, chunk, location);
++		state(shopkeeper).setState(State.QUEUED);
++		requests.put(shopkeeper, request);
++		this.add(request);
+ 	}
+ 
+-	private void setQueued(AbstractShopkeeper shopkeeper) {
+-		assert shopkeeper != null;
+-		ShopkeeperSpawnState spawnState = shopkeeper.getComponents().getOrAdd(ShopkeeperSpawnState.class);
+-		assert !spawnState.isSpawningScheduled();
+-		spawnState.setState(State.QUEUED);
++	void cancel(AbstractShopkeeper shopkeeper) {
++		var request = requests.remove(shopkeeper);
++		if (request != null) this.remove(request);
+ 	}
+ 
+-	private void resetQueued(AbstractShopkeeper shopkeeper) {
+-		assert shopkeeper != null;
+-		ShopkeeperSpawnState spawnState = shopkeeper.getComponents().getOrAdd(ShopkeeperSpawnState.class);
+-		// If this assertion throws: Make sure that the shopkeeper is getting removed from the queue
+-		// when the spawn state changes in the meantime, e.g. by calling
+-		// ShopkeeperSpawner#updateSpawnState instead of setting the spawn state directly.
+-		assert spawnState.getState() == State.QUEUED : "spawnState != QUEUED";
+-		spawnState.setState(State.DESPAWNED);
++	private static ShopkeeperSpawnState state(AbstractShopkeeper shopkeeper) {
++		return shopkeeper.getComponents().getOrAdd(ShopkeeperSpawnState.class);
+ 	}
+ 
+ 	@Override
+-	protected void onAdded(AbstractShopkeeper shopkeeper) {
+-		super.onAdded(shopkeeper);
+-		// Mark the shopkeeper as 'queued':
+-		this.setQueued(shopkeeper);
++	public void shutdown() {
++		super.shutdown();
++		requests.forEach((shopkeeper, request) -> this.onRemoval(request));
+ 	}
+ 
+ 	@Override
+-	protected void onRemoval(AbstractShopkeeper shopkeeper) {
+-		super.onRemoval(shopkeeper);
+-		// Reset the shopkeeper's 'queued' state:
+-		this.resetQueued(shopkeeper);
++	protected void onRemoval(PendingSpawn request) {
++		if (requests.remove(request.shopkeeper, request)) {
++			state(request.shopkeeper).setState(State.DESPAWNED);
++		}
+ 	}
+ 
+ 	@Override
+-	protected Runnable createTask() {
+-		return new SpawnerTask(super.createTask());
++	protected void process(PendingSpawn request) {
++		if (requests.get(request.shopkeeper) != request) return;
++		if (SchedulerUtils.isFolia()) {
++			if (SchedulerUtils.runAtOrOmit(plugin, request.location,
++					() -> this.spawnOnRegion(request)) == null) {
++				this.onRemoval(request);
++			}
++		} else {
++			this.spawnOnRegion(request);
++		}
+ 	}
+ 
+-	@Override
+-	protected void process(AbstractShopkeeper shopkeeper) {
+-		// Reset the shopkeeper's 'queued' state:
+-		this.resetQueued(shopkeeper);
++	private void spawnOnRegion(PendingSpawn request) {
++		var shopkeeper = request.shopkeeper;
++		if (!requests.remove(shopkeeper, request)) return;
++		if (state(shopkeeper).getState() != State.QUEUED) return;
+ 
+-		// Spawn the shopkeeper:
+-		spawner.accept(shopkeeper);
++		state(shopkeeper).setState(State.DESPAWNED);
++		if (shopkeeper.isValid() && shopkeeper.isActive()
++				&& request.chunk.equals(shopkeeper.getChunkCoords())
++				&& request.chunk.isChunkLoaded()) {
++			spawner.accept(shopkeeper);
++		}
+ 	}
+ }
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/spawning/ShopkeeperSpawnState.java b/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/spawning/ShopkeeperSpawnState.java
+index 4e002039..90c13eaa 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/spawning/ShopkeeperSpawnState.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/spawning/ShopkeeperSpawnState.java
+@@ -16,7 +16,7 @@ public final class ShopkeeperSpawnState extends Component {
+ 		DESPAWNING
+ 	}
+ 
+-	private State state = State.DESPAWNED;
++	private volatile State state = State.DESPAWNED;
+ 
+ 	public ShopkeeperSpawnState() {
+ 	}
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/spawning/ShopkeeperSpawner.java b/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/spawning/ShopkeeperSpawner.java
+index 5b06079f..fa8920ee 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/spawning/ShopkeeperSpawner.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/spawning/ShopkeeperSpawner.java
+@@ -1,10 +1,8 @@
+ package com.nisovin.shopkeepers.shopkeeper.spawning;
+ 
+-import com.nisovin.shopkeepers.util.bukkit.SchedulerUtils;
+-
+ import java.util.ArrayList;
+ import java.util.Collection;
+-import java.util.HashMap;
++import java.util.concurrent.ConcurrentHashMap;
+ import java.util.List;
+ import java.util.Map;
+ import java.util.function.Consumer;
+@@ -18,6 +16,7 @@ import org.checkerframework.checker.nullness.qual.Nullable;
+ import com.nisovin.shopkeepers.SKShopkeepersPlugin;
+ import com.nisovin.shopkeepers.api.internal.util.Unsafe;
+ import com.nisovin.shopkeepers.api.shopkeeper.Shopkeeper;
++import com.nisovin.shopkeepers.api.shopobjects.entity.EntityShopObject;
+ import com.nisovin.shopkeepers.api.util.ChunkCoords;
+ import com.nisovin.shopkeepers.config.Settings;
+ import com.nisovin.shopkeepers.debug.DebugOptions;
+@@ -27,6 +26,7 @@ import com.nisovin.shopkeepers.shopkeeper.registry.SKShopkeeperRegistry;
+ import com.nisovin.shopkeepers.shopkeeper.spawning.ShopkeeperSpawnState.State;
+ import com.nisovin.shopkeepers.shopobjects.AbstractShopObject;
+ import com.nisovin.shopkeepers.shopobjects.AbstractShopObjectType;
++import com.nisovin.shopkeepers.util.bukkit.SchedulerUtils;
+ import com.nisovin.shopkeepers.util.bukkit.TextUtils;
+ import com.nisovin.shopkeepers.util.java.Validate;
+ import com.nisovin.shopkeepers.util.logging.Log;
+@@ -70,7 +70,7 @@ public class ShopkeeperSpawner {
+ 	// entry whenever a world is saved, even if the world does not contain any shopkeepers yet.
+ 	// World entries are removed again once the world has been unloaded and the last shopkeeper has
+ 	// been removed.
+-	private final Map<String, WorldData> worlds = new HashMap<>();
++	private final Map<String, WorldData> worlds = new ConcurrentHashMap<>();
+ 
+ 	public ShopkeeperSpawner(SKShopkeepersPlugin plugin, SKShopkeeperRegistry shopkeeperRegistry) {
+ 		Validate.notNull(plugin, "plugin is null");
+@@ -204,7 +204,7 @@ public class ShopkeeperSpawner {
+ 
+ 		// Remove the shopkeeper from the spawn queue, if necessary:
+ 		if (spawnState.getState() == State.QUEUED) {
+-			spawnQueue.remove(shopkeeper);
++			spawnQueue.cancel(shopkeeper);
+ 		}
+ 
+ 		// Set new spawn state:
+@@ -271,6 +271,14 @@ public class ShopkeeperSpawner {
+ 			return SpawnResult.IGNORED_INACTIVE;
+ 		}
+ 
++		var location = shopkeeper.getLocation();
++		if (location == null) return SpawnResult.IGNORED_INACTIVE;
++		if (!SchedulerUtils.owns(location)) {
++			this.updateSpawnState(shopkeeper, State.DESPAWNED);
++			spawnQueue.enqueue(shopkeeper);
++			return SpawnResult.QUEUED;
++		}
++
+ 		boolean alreadySpawned = shopObject.isSpawned();
+ 
+ 		String worldName = Unsafe.assertNonNull(shopkeeper.getWorldName());
+@@ -324,7 +332,7 @@ public class ShopkeeperSpawner {
+ 			this.updateSpawnState(shopkeeper, State.DESPAWNED);
+ 
+ 			// Add the shopkeeper to the spawn queue (this also updates its spawn state):
+-			spawnQueue.add(shopkeeper);
++			spawnQueue.enqueue(shopkeeper);
+ 			return SpawnResult.QUEUED;
+ 		}
+ 	}
+@@ -450,9 +458,37 @@ public class ShopkeeperSpawner {
+ 		// Reset the shopkeeper's spawn state:
+ 		this.updateSpawnState(shopkeeper, State.DESPAWNED);
+ 
++		if (shopObject instanceof EntityShopObject entityShop) {
++			var entity = entityShop.getEntity();
++			if (entity != null && !SchedulerUtils.owns(entity)) {
++				SchedulerUtils.runOnEntity(plugin, entity, () -> {
++					if (entityShop.getEntity() == entity
++							&& getSpawnState(shopkeeper) == State.DESPAWNED) {
++						this.despawnOnRegion(shopkeeper);
++					}
++				});
++				return;
++			}
++		} else {
++			var location = shopkeeper.getLocation();
++			if (location != null && !SchedulerUtils.owns(location)) {
++				SchedulerUtils.runAtOrOmit(plugin, location, () -> {
++					if (location.equals(shopkeeper.getLocation())
++							&& getSpawnState(shopkeeper) == State.DESPAWNED) {
++						this.despawnOnRegion(shopkeeper);
++					}
++				});
++				return;
++			}
++		}
++
++		this.despawnOnRegion(shopkeeper);
++	}
++
++	private void despawnOnRegion(AbstractShopkeeper shopkeeper) {
+ 		// Despawn the shop object:
+ 		try {
+-			shopObject.despawn();
++			shopkeeper.getShopObject().despawn();
+ 		} catch (Throwable e) {
+ 			Log.severe(shopkeeper.getLogPrefix() + "Error during despawning!", e);
+ 		}
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/spawning/ShopkeeperSpawnerWorldListener.java b/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/spawning/ShopkeeperSpawnerWorldListener.java
+index 2f78ac0e..e215e647 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/spawning/ShopkeeperSpawnerWorldListener.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/spawning/ShopkeeperSpawnerWorldListener.java
+@@ -7,6 +7,7 @@ import org.bukkit.event.Listener;
+ import org.bukkit.event.world.WorldSaveEvent;
+ import org.bukkit.event.world.WorldUnloadEvent;
+ 
++import com.nisovin.shopkeepers.util.bukkit.SchedulerUtils;
+ import com.nisovin.shopkeepers.util.java.Validate;
+ 
+ /**
+@@ -29,6 +30,9 @@ class ShopkeeperSpawnerWorldListener implements Listener {
+ 
+ 	@EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+ 	void onWorldSave(WorldSaveEvent event) {
++		// A world-wide event cannot remove blocks from every independently ticking region.
++		// Non-persistent entities are skipped by the server, and block shops restore on activation.
++		if (SchedulerUtils.isFolia()) return;
+ 		World world = event.getWorld();
+ 		worldSaveDespawner.onWorldSave(world);
+ 	}
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/teleporting/ShopkeeperTeleporter.java b/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/teleporting/ShopkeeperTeleporter.java
+index caca0354..9a9ca593 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/teleporting/ShopkeeperTeleporter.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/teleporting/ShopkeeperTeleporter.java
+@@ -1,14 +1,21 @@
+ package com.nisovin.shopkeepers.shopkeeper.teleporting;
+ 
++import java.util.function.Consumer;
++
+ import org.bukkit.Location;
+ import org.bukkit.command.CommandSender;
+ import org.bukkit.entity.Player;
++import org.bukkit.entity.EntityType;
++import org.bukkit.util.BoundingBox;
+ import org.checkerframework.checker.nullness.qual.Nullable;
+ 
++import com.nisovin.shopkeepers.SKShopkeepersPlugin;
+ import com.nisovin.shopkeepers.api.shopkeeper.Shopkeeper;
+ import com.nisovin.shopkeepers.lang.Messages;
++import com.nisovin.shopkeepers.util.bukkit.SchedulerUtils;
+ import com.nisovin.shopkeepers.util.bukkit.TeleportHelper;
+ import com.nisovin.shopkeepers.util.bukkit.TextUtils;
++import com.nisovin.shopkeepers.util.logging.Log;
+ 
+ /**
+  * Helper for teleporting players to shopkeepers.
+@@ -26,6 +33,10 @@ public final class ShopkeeperTeleporter {
+ 			return false;
+ 		}
+ 
++		if (SchedulerUtils.isFolia()) {
++			return teleportOnFolia(player, shopkeeper, force, sender);
++		}
++
+ 		var shopObject = shopkeeper.getShopObject();
+ 		@Nullable Location shopkeeperLocation = shopObject.getLocation();
+ 		if (shopkeeperLocation == null) {
+@@ -40,47 +51,12 @@ public final class ShopkeeperTeleporter {
+ 		}
+ 		assert shopkeeperLocation != null;
+ 
+-		// Teleport the player a few blocks in front of the shopkeeper:
+-		shopkeeperLocation.setYaw(shopkeeper.getYaw());
+-		shopkeeperLocation.setPitch(0);
+-		Location destination = shopkeeperLocation.clone()
+-				.add(shopkeeperLocation.getDirection().multiply(TELEPORT_DISTANCE));
+-
+-		final int shopOffsetX = shopkeeperLocation.getBlockX() - destination.getBlockX();
+-		final int shopOffsetZ = shopkeeperLocation.getBlockZ() - destination.getBlockZ();
+-
+-		@Nullable Location teleportLocation = TELEPORT_HELPER.findSafeDestination(
+-				destination,
+-				player,
+-				// Skip the shopkeeper's location: If the shopkeeper is surrounded by blocks, this
+-				// can trap the player because the shopkeeper cannot be damaged and its bounding box
+-				// can prevent the player from breaking any of the surrounding blocks.
+-				// If the force parameter is used, we check the shopkeeper's location last but still
+-				// allow to teleport.
+-				offset -> offset.getX() == shopOffsetX && offset.getZ() == shopOffsetZ ? force
+-						? 1 : Integer.MAX_VALUE
+-						: 0
+-		);
++		var teleportLocation = findDestination(shopkeeperLocation, shopkeeper.getYaw(), force,
++				player.getType(), player.getBoundingBox(), player.getEyeHeight(true));
+ 		if (teleportLocation == null) {
+-			if (!force) {
+-				if (sender != null) {
+-					TextUtils.sendMessage(sender, Messages.teleportNoSafeLocationFound);
+-				}
+-				return false;
+-			}
+-
+-			// Force: Teleport to the shopkeeper's location, even if it is unsafe.
+-			teleportLocation = shopkeeperLocation;
++			if (sender != null) TextUtils.sendMessage(sender, Messages.teleportNoSafeLocationFound);
++			return false;
+ 		}
+-		assert teleportLocation != null;
+-
+-		// Let the player face the shopkeeper:
+-		// Ignoring pitch for now: This would require taking the shopkeeper's (eye) height into
+-		// account, for all types of shopkeepers.
+-		var teleportPlayerEyeLocationVector = teleportLocation.toVector();
+-		teleportPlayerEyeLocationVector.setY(teleportPlayerEyeLocationVector.getY() + player.getEyeHeight(true));
+-		teleportLocation.setDirection(shopkeeperLocation.toVector().subtract(teleportPlayerEyeLocationVector));
+-		teleportLocation.setPitch(0);
+ 
+ 		if (!player.teleport(teleportLocation)) {
+ 			if (sender != null) {
+@@ -98,6 +74,99 @@ public final class ShopkeeperTeleporter {
+ 		return true;
+ 	}
+ 
++	private static boolean teleportOnFolia(
++			Player player, Shopkeeper shopkeeper, boolean force, @Nullable CommandSender sender
++	) {
++		var fallbackLocation = shopkeeper.getLocation();
++		if (fallbackLocation == null) {
++			notifySender(sender, receiver -> TextUtils.sendMessage(receiver,
++					Messages.teleportShopkeeperWorldNotLoaded));
++			return false;
++		}
++
++		var plugin = SKShopkeepersPlugin.getInstance();
++		SchedulerUtils.runOnEntity(plugin, player, () -> {
++			// Read the player's collision dimensions only on the player's owner.
++			var boundingBox = player.getBoundingBox();
++			var entityType = player.getType();
++			double eyeHeight = player.getEyeHeight(true);
++			var world = fallbackLocation.getWorld();
++			if (world == null) return;
++
++			world.getChunkAtAsync(fallbackLocation).thenAccept(chunk -> {
++				SchedulerUtils.runAtOrOmit(plugin, fallbackLocation, () -> {
++					if (!shopkeeper.isValid() || !fallbackLocation.equals(shopkeeper.getLocation())) {
++						notifySender(sender, receiver -> TextUtils.sendMessage(receiver,
++								Messages.teleportFailed));
++						return;
++					}
++
++					var anchor = fallbackLocation.clone().add(0.5, 0, 0.5);
++					var target = findDestination(anchor, shopkeeper.getYaw(), force,
++							entityType, boundingBox, eyeHeight);
++					if (target == null) {
++						notifySender(sender, receiver -> TextUtils.sendMessage(receiver,
++								Messages.teleportNoSafeLocationFound));
++						return;
++					}
++
++					SchedulerUtils.runOnEntity(plugin, player, () -> {
++						player.teleportAsync(target).whenComplete((success, error) -> {
++							if (error != null) Log.warning("Could not teleport a player to a shop.", error);
++							notifySender(sender, receiver -> {
++								if (Boolean.TRUE.equals(success)) {
++									TextUtils.sendMessage(receiver, Messages.teleportSuccess,
++											"player", TextUtils.getPlayerText(player),
++											"shop", TextUtils.getShopText(shopkeeper));
++								} else {
++									TextUtils.sendMessage(receiver, Messages.teleportFailed);
++								}
++							});
++						});
++					}, () -> notifySender(sender, receiver -> TextUtils.sendMessage(receiver,
++							Messages.teleportFailed)));
++				});
++			}).exceptionally(error -> {
++				Log.warning("Could not load the destination chunk for a shop teleport.", error);
++				notifySender(sender, receiver -> TextUtils.sendMessage(receiver, Messages.teleportFailed));
++				return null;
++			});
++		}, () -> notifySender(sender, receiver -> TextUtils.sendMessage(receiver, Messages.teleportFailed)));
++		return true;
++	}
++
++	private static void notifySender(@Nullable CommandSender sender, Consumer<CommandSender> action) {
++		if (sender instanceof Player player) {
++			SchedulerUtils.runOnEntity(SKShopkeepersPlugin.getInstance(), player, () -> action.accept(player));
++		} else if (sender != null) {
++			action.accept(sender);
++		}
++	}
++
++	private static @Nullable Location findDestination(
++			Location anchor, float yaw, boolean force, EntityType entityType,
++			BoundingBox boundingBox, double eyeHeight
++	) {
++		anchor.setYaw(yaw);
++		anchor.setPitch(0);
++		var destination = anchor.clone().add(anchor.getDirection().multiply(TELEPORT_DISTANCE));
++		int offsetX = anchor.getBlockX() - destination.getBlockX();
++		int offsetZ = anchor.getBlockZ() - destination.getBlockZ();
++		var target = TELEPORT_HELPER.findSafeDestination(destination, entityType, boundingBox,
++				offset -> offset.getX() == offsetX && offset.getZ() == offsetZ
++						? (force ? 1 : Integer.MAX_VALUE) : 0);
++		if (target == null) {
++			if (!force) return null;
++			target = anchor.clone();
++		}
++
++		var eye = target.toVector();
++		eye.setY(eye.getY() + eyeHeight);
++		target.setDirection(anchor.toVector().subtract(eye));
++		target.setPitch(0);
++		return target;
++	}
++
+ 	private ShopkeeperTeleporter() {
+ 	}
+ }
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/ticking/ShopkeeperTicker.java b/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/ticking/ShopkeeperTicker.java
+index 85d351d7..ff9a45cf 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/ticking/ShopkeeperTicker.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/shopkeeper/ticking/ShopkeeperTicker.java
+@@ -3,11 +3,13 @@ package com.nisovin.shopkeepers.shopkeeper.ticking;
+ import java.util.ArrayList;
+ import java.util.Collection;
+ import java.util.List;
++import java.util.Map;
+ import java.util.Set;
+ import java.util.concurrent.ConcurrentHashMap;
+ import java.util.concurrent.atomic.AtomicBoolean;
+ 
+ import org.bukkit.entity.Entity;
++import org.checkerframework.checker.nullness.qual.Nullable;
+ 
+ import com.nisovin.shopkeepers.SKShopkeepersPlugin;
+ import com.nisovin.shopkeepers.debug.DebugOptions;
+@@ -94,6 +96,8 @@ public class ShopkeeperTicker {
+ 
+ 	private final CyclicCounter activeTickingGroup = new CyclicCounter(TICKING_GROUPS);
+ 	// Set from the shopkeeper region threads when a tick dirtied or deleted a shopkeeper.
++	private final Map<AbstractShopkeeper, Entity> retiredEntities = new ConcurrentHashMap<>();
++	private final Set<AbstractShopkeeper> pendingTicks = ConcurrentHashMap.newKeySet();
+ 	private final AtomicBoolean dirtySinceLastSave = new AtomicBoolean(false);
+ 
+ 	public ShopkeeperTicker(SKShopkeepersPlugin plugin) {
+@@ -117,6 +121,8 @@ public class ShopkeeperTicker {
+ 		// Shopkeepers stop their ticking automatically once they are deactivated. On shutdown, we
+ 		// still clear the registration state to avoid leaking references.
+ 		this.ensureEmpty();
++		pendingTicks.clear();
++		retiredEntities.clear();
+ 	}
+ 
+ 	private void ensureEmpty() {
+@@ -170,6 +176,7 @@ public class ShopkeeperTicker {
+ 				+ "Ticking stopped.");
+ 
+ 		this.removeShopkeeper(shopkeeper);
++		retiredEntities.remove(shopkeeper);
+ 
+ 		// Inform the shopkeeper:
+ 		try {
+@@ -216,20 +223,32 @@ public class ShopkeeperTicker {
+ 	/**
+ 	 * Runs on the global region. It only coordinates: each selected shopkeeper's {@link
+ 	 * AbstractShopkeeper#tick()} is dispatched to the scheduler of the region that owns the
+-	 * shopkeeper's entity, so world and entity access happens on the owning thread on Folia.
++	 * shopkeeper's entity, or the shopkeeper's location when no entity exists.
+ 	 */
+ 	private void tickShopkeepers() {
+ 		TickingGroup tickingGroup = this.getTickingGroup(activeTickingGroup.getValue());
+ 
+ 		for (AbstractShopkeeper shopkeeper : tickingGroup.snapshot()) {
+-			if (!shopkeeper.isTicking()) continue; // Unregistered concurrently
++			if (!shopkeeper.isTicking() || !pendingTicks.add(shopkeeper)) continue;
+ 			Entity entity = this.getTickEntity(shopkeeper);
+-			if (entity == null) {
+-				// Not backed by a spawned entity (e.g. virtual shopkeepers), which are not ticked.
++			Entity retiredEntity = retiredEntities.remove(shopkeeper);
++			if (entity == null || entity == retiredEntity) {
++				this.dispatchLocationTick(shopkeeper, retiredEntity);
+ 				continue;
+ 			}
+-			// Dispatch to the entity's scheduler so ticking follows the entity's region on Folia.
+-			SchedulerUtils.runForEntityOrOmit(plugin, entity, () -> tickShopkeeperOnRegion(shopkeeper));
++
++			Runnable retired = () -> {
++				if (shopkeeper.isTicking()) retiredEntities.put(shopkeeper, entity);
++				pendingTicks.remove(shopkeeper);
++			};
++			var task = SchedulerUtils.runForEntityOrOmit(plugin, entity, () -> {
++				try {
++					if (this.getTickEntity(shopkeeper) == entity) this.tickShopkeeperOnRegion(shopkeeper);
++				} finally {
++					pendingTicks.remove(shopkeeper);
++				}
++			}, retired);
++			if (task == null) this.dispatchLocationTick(shopkeeper, entity);
+ 		}
+ 
+ 		// Trigger a delayed save if any shopkeeper got dirtied or deleted since the last save:
+@@ -241,7 +260,31 @@ public class ShopkeeperTicker {
+ 		activeTickingGroup.getAndIncrement();
+ 	}
+ 
+-	private Entity getTickEntity(AbstractShopkeeper shopkeeper) {
++	private void dispatchLocationTick(AbstractShopkeeper shopkeeper, @Nullable Entity retired) {
++		var location = shopkeeper.getLocation();
++		if (location == null) {
++			pendingTicks.remove(shopkeeper);
++			return;
++		}
++
++		var task = SchedulerUtils.runAtOrOmit(plugin, location, () -> {
++			try {
++				if (!shopkeeper.isTicking() || !location.equals(shopkeeper.getLocation())) return;
++				var chunk = shopkeeper.getChunkCoords();
++				if (chunk == null || !chunk.isChunkLoaded()) return;
++				if (retired != null && shopkeeper.getShopObject() instanceof BaseEntityShopObject<?> object) {
++					object.forgetRetiredEntity(retired);
++				}
++
++				if (this.getTickEntity(shopkeeper) == null) this.tickShopkeeperOnRegion(shopkeeper);
++			} finally {
++				pendingTicks.remove(shopkeeper);
++			}
++		});
++		if (task == null) pendingTicks.remove(shopkeeper);
++	}
++
++	private @Nullable Entity getTickEntity(AbstractShopkeeper shopkeeper) {
+ 		AbstractShopObject shopObject = shopkeeper.getShopObject();
+ 		if (shopObject instanceof BaseEntityShopObject<?> entityShopObject) {
+ 			return entityShopObject.getEntity();
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/shopobjects/block/BlockShopObjectIds.java b/modules/main/src/main/java/com/nisovin/shopkeepers/shopobjects/block/BlockShopObjectIds.java
+index 12405235..fa34b6f1 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/shopobjects/block/BlockShopObjectIds.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/shopobjects/block/BlockShopObjectIds.java
+@@ -61,7 +61,8 @@ public final class BlockShopObjectIds {
+ 
+ 	// Note: We do not need to reset the shared block location after use. Its attributes are
+ 	// overwritten with subsequent use, and it does not hold on to any costly resources.
+-	private static final MutableBlockLocation sharedBlockLocation = new MutableBlockLocation();
++	private static final ThreadLocal<MutableBlockLocation> sharedBlockLocation =
++			ThreadLocal.withInitial(MutableBlockLocation::new);
+ 
+ 	/**
+ 	 * Gets the object id for the given {@link Block}.
+@@ -104,8 +105,9 @@ public final class BlockShopObjectIds {
+ 	 */
+ 	public static Object getSharedObjectId(String worldName, int blockX, int blockY, int blockZ) {
+ 		Validate.notEmpty(worldName, "worldName is null or empty");
+-		sharedBlockLocation.set(worldName, blockX, blockY, blockZ);
+-		return sharedBlockLocation;
++		var location = sharedBlockLocation.get();
++		location.set(worldName, blockX, blockY, blockZ);
++		return location;
+ 	}
+ 
+ 	private BlockShopObjectIds() {
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/shopobjects/block/base/BaseBlockShopListener.java b/modules/main/src/main/java/com/nisovin/shopkeepers/shopobjects/block/base/BaseBlockShopListener.java
+index 96dfeb6a..b4c8daef 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/shopobjects/block/base/BaseBlockShopListener.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/shopobjects/block/base/BaseBlockShopListener.java
+@@ -1,9 +1,9 @@
+ package com.nisovin.shopkeepers.shopobjects.block.base;
+ 
+-import java.util.HashMap;
+ import java.util.List;
+ import java.util.Map;
+ import java.util.stream.Stream;
++import java.util.concurrent.ConcurrentHashMap;
+ 
+ import org.bukkit.Bukkit;
+ import org.bukkit.World;
+@@ -56,7 +56,8 @@ class BaseBlockShopListener implements Listener {
+ 			= Stream.concat(Stream.of(BlockFace.SELF), BlockFaceUtils.getBlockSides().stream())
+ 					.toArray(length -> new @NonNull BlockFace[length]);
+ 
+-	private static final MutableBlockLocation SHARED_BLOCK_LOCATION = new MutableBlockLocation();
++	private static final ThreadLocal<MutableBlockLocation> SHARED_BLOCK_LOCATION =
++			ThreadLocal.withInitial(MutableBlockLocation::new);
+ 
+ 	private final SKShopkeepersPlugin plugin;
+ 	private final BaseBlockShops baseBlockShops;
+@@ -72,7 +73,7 @@ class BaseBlockShopListener implements Listener {
+ 	// location. E.g. the number of block shopkeepers, but tickets can also be added for other
+ 	// purposes. When this number reaches zero, the map entry is removed and block physics are no
+ 	// longer cancelled for the location.
+-	private final Map<BlockLocation, Integer> cancelledBlockPhysics = new HashMap<>();
++	private final Map<BlockLocation, Integer> cancelledBlockPhysics = new ConcurrentHashMap<>();
+ 
+ 	BaseBlockShopListener(SKShopkeepersPlugin plugin, BaseBlockShops blockShops) {
+ 		this.plugin = plugin;
+@@ -94,13 +95,13 @@ class BaseBlockShopListener implements Listener {
+ 	}
+ 
+ 	void addBlockPhysicsCancellation(Block block) {
+-		var blockLocation = SHARED_BLOCK_LOCATION;
++		var blockLocation = SHARED_BLOCK_LOCATION.get();
+ 		blockLocation.set(block);
+ 		this.addBlockPhysicsCancellation(blockLocation);
+ 	}
+ 
+ 	void removeBlockPhysicsCancellation(Block block) {
+-		var blockLocation = SHARED_BLOCK_LOCATION;
++		var blockLocation = SHARED_BLOCK_LOCATION.get();
+ 		blockLocation.set(block);
+ 		this.removeBlockPhysicsCancellation(blockLocation);
+ 	}
+@@ -277,8 +278,8 @@ class BaseBlockShopListener implements Listener {
+ 		int blockY = block.getY();
+ 		int blockZ = block.getZ();
+ 
+-		var blockLocation = SHARED_BLOCK_LOCATION;
+-		SHARED_BLOCK_LOCATION.set(worldName, blockX, blockY, blockZ);
++		var blockLocation = SHARED_BLOCK_LOCATION.get();
++		blockLocation.set(worldName, blockX, blockY, blockZ);
+ 
+ 		if (cancelledBlockPhysics.containsKey(blockLocation)) {
+ 			event.setCancelled(true);
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/shopobjects/block/base/BaseBlockShopObject.java b/modules/main/src/main/java/com/nisovin/shopkeepers/shopobjects/block/base/BaseBlockShopObject.java
+index 7377ff29..1fcce6ae 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/shopobjects/block/base/BaseBlockShopObject.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/shopobjects/block/base/BaseBlockShopObject.java
+@@ -2,6 +2,7 @@ package com.nisovin.shopkeepers.shopobjects.block.base;
+ 
+ import java.util.concurrent.TimeUnit;
+ 
++import org.bukkit.Bukkit;
+ import org.bukkit.Location;
+ import org.bukkit.Material;
+ import org.bukkit.block.Block;
+@@ -15,6 +16,7 @@ import com.nisovin.shopkeepers.debug.DebugOptions;
+ import com.nisovin.shopkeepers.shopkeeper.AbstractShopkeeper;
+ import com.nisovin.shopkeepers.shopobjects.ShopkeeperMetadata;
+ import com.nisovin.shopkeepers.shopobjects.block.AbstractBlockShopObject;
++import com.nisovin.shopkeepers.util.bukkit.SchedulerUtils;
+ import com.nisovin.shopkeepers.util.java.CyclicCounter;
+ import com.nisovin.shopkeepers.util.java.RateLimiter;
+ import com.nisovin.shopkeepers.util.logging.Log;
+@@ -186,6 +188,13 @@ public abstract class BaseBlockShopObject extends AbstractBlockShopObject {
+ 		Block block = this.block;
+ 		if (block == null) return;
+ 
++		if (SchedulerUtils.isFolia() && Bukkit.isStopping()) {
++			// No tick region remains to modify the block. The shop will restore it on startup.
++			this.block = null;
++			this.onIdChanged();
++			return;
++		}
++
+ 		// Remove the block:
+ 		block.setType(Material.AIR, false);
+ 		this.block = null;
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/shopobjects/entity/base/BaseEntityShopListener.java b/modules/main/src/main/java/com/nisovin/shopkeepers/shopobjects/entity/base/BaseEntityShopListener.java
+index 1cbb2abc..6dd07828 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/shopobjects/entity/base/BaseEntityShopListener.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/shopobjects/entity/base/BaseEntityShopListener.java
+@@ -1,9 +1,9 @@
+ package com.nisovin.shopkeepers.shopobjects.entity.base;
+ 
+-import java.util.HashMap;
+ import java.util.Map;
+ import java.util.UUID;
+ import java.util.concurrent.TimeUnit;
++import java.util.concurrent.ConcurrentHashMap;
+ 
+ import org.bukkit.Bukkit;
+ import org.bukkit.entity.Entity;
+@@ -81,7 +81,7 @@ class BaseEntityShopListener implements Listener {
+ 	private final SKShopkeeperRegistry shopkeeperRegistry;
+ 
+ 	// Key: Player id
+-	private final Map<UUID, EntityInteraction> lastEntityInteractions = new HashMap<>();
++	private final Map<UUID, EntityInteraction> lastEntityInteractions = new ConcurrentHashMap<>();
+ 
+ 	// Tries to detect players left clicking entities.
+ 	// Only used if left click interactions are enabled in the config, and only on Spigot servers:
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/shopobjects/entity/base/BaseEntityShopObject.java b/modules/main/src/main/java/com/nisovin/shopkeepers/shopobjects/entity/base/BaseEntityShopObject.java
+index aaa9c506..920f2f3b 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/shopobjects/entity/base/BaseEntityShopObject.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/shopobjects/entity/base/BaseEntityShopObject.java
+@@ -6,6 +6,7 @@ import java.util.Set;
+ import java.util.concurrent.TimeUnit;
+ 
+ import org.bukkit.Difficulty;
++import org.bukkit.Bukkit;
+ import org.bukkit.Location;
+ import org.bukkit.Material;
+ import org.bukkit.World;
+@@ -35,6 +36,7 @@ import com.nisovin.shopkeepers.ui.editor.Button;
+ import com.nisovin.shopkeepers.util.annotations.ReadWrite;
+ import com.nisovin.shopkeepers.util.bukkit.EntityUtils;
+ import com.nisovin.shopkeepers.util.bukkit.LocationUtils;
++import com.nisovin.shopkeepers.util.bukkit.SchedulerUtils;
+ import com.nisovin.shopkeepers.util.bukkit.TextUtils;
+ import com.nisovin.shopkeepers.util.bukkit.Ticks;
+ import com.nisovin.shopkeepers.util.bukkit.WorldUtils;
+@@ -78,12 +80,11 @@ public abstract class BaseEntityShopObject<E extends Entity>
+ 	protected static final int MAX_RESPAWN_ATTEMPTS = 5;
+ 	protected static final int THROTTLED_CHECK_PERIOD_SECONDS = 60;
+ 
+-	private static final Location sharedLocation = new Location(null, 0, 0, 0);
+ 
+ 	protected final BaseEntityShopObjectCreationContext context;
+ 	private final BaseEntityShopObjectType<?> shopObjectType;
+ 
+-	private @Nullable E entity;
++	private volatile @Nullable E entity;
+ 	private @Nullable Location lastSpawnLocation = null;
+ 	private int respawnAttempts = 0;
+ 	private boolean debuggingSpawn = false;
+@@ -448,6 +449,12 @@ public abstract class BaseEntityShopObject<E extends Entity>
+ 	public void despawn() {
+ 		if (entity == null) return;
+ 
++		if (SchedulerUtils.isFolia() && Bukkit.isStopping()) {
++			// Folia has stopped its region scheduler. These entities are already non-persistent.
++			this.forgetRetiredEntity(Unsafe.assertNonNull(entity));
++			return;
++		}
++
+ 		// Clean up entity:
+ 		this.cleanUpEntity();
+ 		lastSpawnLocation = null;
+@@ -456,22 +463,50 @@ public abstract class BaseEntityShopObject<E extends Entity>
+ 		this.onIdChanged();
+ 	}
+ 
++	// The scheduler reports that the old entity is retired; do not access its world state.
++	public void forgetRetiredEntity(Entity retired) {
++		if (this.entity != retired) return;
++		this.cleanupAI();
++		this.entity = null;
++		this.lastSpawnLocation = null;
++		this.onIdChanged();
++	}
++
+ 	@Override
+ 	public boolean move() {
+ 		Entity entity = this.entity;
+ 		if (entity == null) return false; // Ignore if not spawned
+ 
++		var plugin = SKShopkeepersPlugin.getInstance();
++		var destination = shopkeeper.getLocation();
++		if (destination == null) return false;
++		if (!SchedulerUtils.owns(destination)) {
++			return SchedulerUtils.runAtOrOmit(plugin, destination, () -> {
++				if (entity == this.entity && destination.equals(shopkeeper.getLocation())) {
++					this.move();
++				}
++			}) != null;
++		}
++
+ 		Location spawnLocation = this.getSpawnLocation();
+ 		if (spawnLocation == null) return false;
++		if (!SchedulerUtils.isFolia()) {
++			this.lastSpawnLocation = spawnLocation;
++			boolean success = plugin.getForcingEntityTeleporter().teleport(entity, spawnLocation);
++			context.baseEntityShops.getEntityAI().updateLocation(this);
++			return success;
++		}
+ 
+-		this.lastSpawnLocation = spawnLocation;
+-		boolean teleportSuccess = SKShopkeepersPlugin.getInstance().getForcingEntityTeleporter()
+-				.teleport(entity, spawnLocation);
+-
+-		// Inform the AI system:
+-		context.baseEntityShops.getEntityAI().updateLocation(this);
+-
+-		return teleportSuccess;
++		SchedulerUtils.runOnEntity(plugin, entity, () -> {
++			if (entity != this.entity || !destination.equals(shopkeeper.getLocation())) return;
++			this.lastSpawnLocation = spawnLocation;
++			plugin.getForcingEntityTeleporter().teleportAsync(entity, spawnLocation).thenAccept(success -> {
++				if (success && entity == this.entity && entity.isValid()) {
++					context.baseEntityShops.getEntityAI().updateLocation(this);
++				}
++			});
++		});
++		return true;
+ 	}
+ 
+ 	// TICKING
+@@ -617,7 +652,7 @@ public abstract class BaseEntityShopObject<E extends Entity>
+ 		// shopkeeper mob up to one block below their location when they are respawned (we just
+ 		// don't move them there dynamically during this check). If the mob is supposed to
+ 		// dynamically move when the block below it is broken, gravity needs to be enabled.
+-		Location entityLoc = Unsafe.assertNonNull(entity.getLocation(sharedLocation));
++		Location entityLoc = Unsafe.assertNonNull(entity.getLocation());
+ 		Location lastSpawnLocation = Unsafe.assertNonNull(this.lastSpawnLocation);
+ 		// This also account for the worlds being different:
+ 		if (LocationUtils.getDistanceSquared(entityLoc, lastSpawnLocation) > 0.2D) {
+@@ -635,7 +670,8 @@ public abstract class BaseEntityShopObject<E extends Entity>
+ 			// due to gravity and then placing a block below its actual spawn location for the
+ 			// shopkeeper to now be able to stand on.
+ 			// Non-null: This is only called for shopkeepers in active chunks, i.e. loaded worlds.
+-			Location spawnLocation = Unsafe.assertNonNull(this.getSpawnLocation());
++			Location spawnLocation = SchedulerUtils.owns(lastSpawnLocation)
++					? Unsafe.assertNonNull(this.getSpawnLocation()) : lastSpawnLocation.clone();
+ 			spawnLocation.setYaw(entityLoc.getYaw());
+ 			spawnLocation.setPitch(entityLoc.getPitch());
+ 			this.lastSpawnLocation = spawnLocation;
+@@ -645,7 +681,6 @@ public abstract class BaseEntityShopObject<E extends Entity>
+ 
+ 			this.overwriteAI();
+ 		}
+-		sharedLocation.setWorld(null); // Reset
+ 	}
+ 
+ 	public void teleportBack() {
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/shopobjects/entity/base/EntityAI.java b/modules/main/src/main/java/com/nisovin/shopkeepers/shopobjects/entity/base/EntityAI.java
+index 7777566f..3e214fed 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/shopobjects/entity/base/EntityAI.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/shopobjects/entity/base/EntityAI.java
+@@ -11,6 +11,7 @@ import java.util.Map;
+ import java.util.Set;
+ import java.util.concurrent.ConcurrentHashMap;
+ import java.util.concurrent.CopyOnWriteArrayList;
++import java.util.concurrent.atomic.AtomicBoolean;
+ import java.util.concurrent.atomic.AtomicInteger;
+ 
+ import org.bukkit.Bukkit;
+@@ -150,6 +151,7 @@ public class EntityAI implements Listener {
+ 		// more frequent gravity updates. Flying entities do not use this 'falling' state, since
+ 		// they are expected to remain in their flying state for longer, so we can use the reduced
+ 		// fallingCheckLimiter rate for them.
++		private final AtomicBoolean dispatchPending = new AtomicBoolean();
+ 		public boolean falling = false;
+ 		public double distanceToGround = 0.0D;
+ 
+@@ -374,7 +376,7 @@ public class EntityAI implements Listener {
+ 
+ 	// TASK
+ 
+-	private void startTask() {
++	private synchronized void startTask() {
+ 		if (aiTask != null) return; // Already running
+ 
+ 		// Start AI task:
+@@ -387,7 +389,7 @@ public class EntityAI implements Listener {
+ 		);
+ 	}
+ 
+-	private void stopTask() {
++	private synchronized void stopTask() {
+ 		if (aiTask != null) {
+ 			aiTask.cancel();
+ 			aiTask = null;
+@@ -557,8 +559,19 @@ public class EntityAI implements Listener {
+ 		// Dispatch each tracked entity's gravity/AI to the region thread that owns the entity.
+ 		for (EntityData entityData : new ArrayList<>(shopObjects.values())) {
+ 			Entity entity = entityData.shopObject.getEntity();
+-			if (entity == null) continue;
+-			SchedulerUtils.runForEntityOrOmit(plugin, entity, () -> processEntityOnRegion(entityData));
++			if (entity == null || !entityData.dispatchPending.compareAndSet(false, true)) continue;
++
++			var task = SchedulerUtils.runForEntityOrOmit(plugin, entity, () -> {
++				try {
++					if (shopObjects.get(entityData.shopObject) == entityData
++							&& entityData.shopObject.getEntity() == entity) {
++						this.processEntityOnRegion(entityData);
++					}
++				} finally {
++					entityData.dispatchPending.set(false);
++				}
++			}, () -> entityData.dispatchPending.set(false));
++			if (task == null) entityData.dispatchPending.set(false);
+ 		}
+ 	}
+ 
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/shopobjects/living/types/MannequinShop.java b/modules/main/src/main/java/com/nisovin/shopkeepers/shopobjects/living/types/MannequinShop.java
+index fefaff3a..212ecb11 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/shopobjects/living/types/MannequinShop.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/shopobjects/living/types/MannequinShop.java
+@@ -332,8 +332,14 @@ public class MannequinShop extends SKLivingShopObject<LivingEntity> {
+ 				return;
+ 			}
+ 
+-			SchedulerUtils.runOnMainThreadOrOmit(plugin, () -> {
+-				this.updateProfile(player, preparedInput, updatedProfile);
++			SchedulerUtils.runForEntityOrOmit(plugin, player, () -> {
++				var entity = this.getEntity();
++				if (entity != null && !SchedulerUtils.owns(entity)) {
++					SchedulerUtils.runOnEntity(plugin, entity,
++							() -> this.updateProfile(player, preparedInput, updatedProfile));
++				} else {
++					this.updateProfile(player, preparedInput, updatedProfile);
++				}
+ 			});
+ 		});
+ 	}
+@@ -353,16 +359,18 @@ public class MannequinShop extends SKLivingShopObject<LivingEntity> {
+ 		// Apply the profile:
+ 		this.setProfile(profile);
+ 
+-		// Inform player:
+-		if (profile == null) {
+-			TextUtils.sendMessage(player, Messages.mannequinProfileCleared);
+-		} else {
+-			var profileName = Unsafe.assertNonNull(profile.getName());
+-			TextUtils.sendMessage(player, Messages.mannequinProfileSet, "profileName", profileName);
+-		}
++		SchedulerUtils.runOnEntity(SKShopkeepersPlugin.getInstance(), player, () -> {
++			// Inform player:
++			if (profile == null) {
++				TextUtils.sendMessage(player, Messages.mannequinProfileCleared);
++			} else {
++				var profileName = Unsafe.assertNonNull(profile.getName());
++				TextUtils.sendMessage(player, Messages.mannequinProfileSet, "profileName", profileName);
++			}
+ 
+-		// Call event:
+-		Bukkit.getPluginManager().callEvent(new ShopkeeperEditedEvent(shopkeeper, player));
++			// Call event:
++			Bukkit.getPluginManager().callEvent(new ShopkeeperEditedEvent(shopkeeper, player));
++		});
+ 
+ 		// Save:
+ 		shopkeeper.save();
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/shopobjects/living/types/villager/VillagerSounds.java b/modules/main/src/main/java/com/nisovin/shopkeepers/shopobjects/living/types/villager/VillagerSounds.java
+index c759447d..058a3060 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/shopobjects/living/types/villager/VillagerSounds.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/shopobjects/living/types/villager/VillagerSounds.java
+@@ -162,6 +162,7 @@ public class VillagerSounds extends TradingListener {
+ 		if (villager == null) return; // Not spawned
+ 
+ 		Location playerLocation = tradingPlayer.getLocation();
++		if (!SchedulerUtils.owns(villager)) return;
+ 		Location villagerLocation = villager.getLocation();
+ 		if (!this.isTradingPlayerCloseToVillager(playerLocation, villagerLocation)) {
+ 			return;
+@@ -234,8 +235,8 @@ public class VillagerSounds extends TradingListener {
+ 			// We are already about to process another inventory interaction.
+ 			return;
+ 		}
+-		tradeInteractionTask = SchedulerUtils.runTaskOrOmit(
+-				SKShopkeepersPlugin.getInstance(),
++		tradeInteractionTask = SchedulerUtils.runForEntityOrOmit(
++				SKShopkeepersPlugin.getInstance(), uiSession.getPlayer(),
+ 				new ProcessTradeInteractionTask(uiSession)
+ 		);
+ 	}
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/storage/SKShopkeeperStorage.java b/modules/main/src/main/java/com/nisovin/shopkeepers/storage/SKShopkeeperStorage.java
+index bdf69aad..b25020bd 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/storage/SKShopkeeperStorage.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/storage/SKShopkeeperStorage.java
+@@ -7,6 +7,7 @@ import java.nio.file.Path;
+ import java.time.LocalDateTime;
+ import java.util.Arrays;
+ import java.util.Collections;
++import java.util.HashMap;
+ import java.util.HashSet;
+ import java.util.LinkedHashSet;
+ import java.util.List;
+@@ -113,6 +114,12 @@ public class SKShopkeeperStorage implements ShopkeeperStorage {
+ 	// deleted. This Set is swapped with another, empty Set when the shopkeepers are saved, so that
+ 	// we can track the shopkeepers that are marked as dirty in the meantime.
+ 	private Set<AbstractShopkeeper> dirtyShopkeepers = new LinkedHashSet<>();
++	private final Set<Integer> reservedIds = new HashSet<>();
++	// Live shop data is snapshotted on its owner before the global writer can see it.
++	private final Map<AbstractShopkeeper, Long> dirtyRevisions = new HashMap<>();
++	private final Map<AbstractShopkeeper, DataContainer> readySnapshots = new HashMap<>();
++	private final Set<AbstractShopkeeper> pendingSnapshots = new HashSet<>();
++	private long snapshotRevision;
+ 	// Shopkeepers (their ids) whose data we transferred to the storage, but which we were not yet
+ 	// able to save to disk.
+ 	// This Set is not modified while a save is in progress.
+@@ -132,7 +139,7 @@ public class SKShopkeeperStorage implements ShopkeeperStorage {
+ 	// Flag to (temporarily) turn off saving. This can for example be set if there is an issue with
+ 	// loading the shopkeeper data, so that the save file doesn't get overwritten by any subsequent
+ 	// save requests.
+-	private boolean savingDisabled = false;
++	private volatile boolean savingDisabled = false;
+ 	private @Nullable ScheduledTask delayedSaveTask = null;
+ 
+ 	public SKShopkeeperStorage(SKShopkeepersPlugin plugin) {
+@@ -190,6 +197,10 @@ public class SKShopkeeperStorage implements ShopkeeperStorage {
+ 		savingDisabled = false;
+ 		pendingSaveRequest = false;
+ 		dirtyShopkeepers.clear();
++		reservedIds.clear();
++		dirtyRevisions.clear();
++		readySnapshots.clear();
++		pendingSnapshots.clear();
+ 		unsavedShopkeepers.clear();
+ 		unsavedDeletedShopkeepers.clear();
+ 		shopkeepersToDelete.clear();
+@@ -216,40 +227,20 @@ public class SKShopkeeperStorage implements ShopkeeperStorage {
+ 
+ 	// SHOPKEEPER IDs
+ 
+-	/**
+-	 * Gets an unused shopkeeper id that can be used for a new shopkeeper.
+-	 * <p>
+-	 * This does not increment the shopkeeper id counter on its own, because we do not want to
+-	 * increment it in case the shopkeeper creation fails. Use {@link #onShopkeeperIdUsed(int)} once
+-	 * the id is actually being used.
+-	 * 
+-	 * @return the next unused shopkeeper id
+-	 */
+-	public int getNextShopkeeperId() {
+-		int nextId = nextShopkeeperId; // Can end up negative after increments due to overflows
+-		if (nextId <= 0 || !this.isUnusedId(nextId)) {
+-			// Try to use an id larger than the max currently used id:
+-			int maxId = maxUsedShopkeeperId;
+-			assert maxId > 0;
+-			if (maxId < Integer.MAX_VALUE) {
+-				nextId = maxId + 1; // Causes no overflow
+-				assert this.isUnusedId(nextId); // There is no used id greater than the max id
+-			} else {
+-				// Find the first unused id:
+-				nextId = 1;
+-				while (!this.isUnusedId(nextId)) {
+-					if (nextId == Integer.MAX_VALUE) {
+-						// All ids are in use (unlikely..):
+-						throw new IllegalStateException("No unused shopkeeper ids available!");
+-					}
+-					nextId++;
+-				}
+-				assert nextId > 0;
+-			}
+-			// Remember the found next id:
+-			nextShopkeeperId = nextId;
++	// Reserve while the caller builds the shop on its own region, outside the storage lock.
++	public synchronized int reserveShopkeeperId() {
++		int id = nextShopkeeperId > 0 ? nextShopkeeperId : 1;
++		int first = id;
++		while (!this.isUnusedId(id)) {
++			id = id == Integer.MAX_VALUE ? 1 : id + 1;
++			if (id == first) throw new IllegalStateException("No unused shopkeeper ids available!");
+ 		}
+-		return nextId;
++		reservedIds.add(id);
++		return id;
++	}
++
++	public synchronized void releaseShopkeeperId(int id) {
++		reservedIds.remove(id);
+ 	}
+ 
+ 	/**
+@@ -263,6 +254,10 @@ public class SKShopkeeperStorage implements ShopkeeperStorage {
+ 	 * @return <code>true</code> if the shopkeeper id is not yet being used
+ 	 */
+ 	private boolean isUnusedId(int id) {
++		if (reservedIds.contains(id) || this.getShopkeeperRegistry().getShopkeeperById(id) != null) {
++			return false;
++		}
++
+ 		// Check if there is data for a shopkeeper with this id (this includes shopkeepers that
+ 		// could not be loaded for some reason, or are currently not loaded):
+ 		if (saveData.contains(String.valueOf(id))) return false;
+@@ -317,7 +312,7 @@ public class SKShopkeeperStorage implements ShopkeeperStorage {
+ 	 * @param id
+ 	 *            the shopkeeper id
+ 	 */
+-	public void onShopkeeperIdUsed(int id) {
++	public synchronized void onShopkeeperIdUsed(int id) {
+ 		if (id > maxUsedShopkeeperId) {
+ 			maxUsedShopkeeperId = id;
+ 		}
+@@ -678,7 +673,7 @@ public class SKShopkeeperStorage implements ShopkeeperStorage {
+ 	// Note: This does not take into account any unsaved data that a save in progress might
+ 	// currently process.
+ 	@Override
+-	public boolean isDirty() {
++	public synchronized boolean isDirty() {
+ 		assert !saveTask.isPostProcessing();
+ 
+ 		// Explicit save request pending:
+@@ -712,8 +707,11 @@ public class SKShopkeeperStorage implements ShopkeeperStorage {
+ 	 * @param shopkeeper
+ 	 *            the shopkeeper
+ 	 */
+-	public void deleteShopkeeper(AbstractShopkeeper shopkeeper) {
++	public synchronized void deleteShopkeeper(AbstractShopkeeper shopkeeper) {
+ 		Validate.notNull(shopkeeper, "shopkeeper is null");
++		dirtyRevisions.remove(shopkeeper);
++		readySnapshots.remove(shopkeeper);
++		pendingSnapshots.remove(shopkeeper);
+ 		// If the save task is currently running (and not in its synchronous post-processing
+ 		// callback), we defer the deletion of the shopkeeper's data:
+ 		if (saveTask.isRunning() && !saveTask.isPostProcessing()) {
+@@ -760,7 +758,7 @@ public class SKShopkeeperStorage implements ShopkeeperStorage {
+ 	 * 
+ 	 * @return the number of unsaved deleted shopkeepers
+ 	 */
+-	public int getUnsavedDeletedShopkeepersCount() {
++	public synchronized int getUnsavedDeletedShopkeepersCount() {
+ 		return unsavedDeletedShopkeepers.size() + shopkeepersToDelete.size();
+ 	}
+ 
+@@ -773,17 +771,64 @@ public class SKShopkeeperStorage implements ShopkeeperStorage {
+ 	 */
+ 	public void markDirty(AbstractShopkeeper shopkeeper) {
+ 		Validate.notNull(shopkeeper, "shopkeeper is null");
+-		Validate.isTrue(shopkeeper.isValid(), "shopkeeper is invalid");
+-		assert !unsavedDeletedShopkeepers.contains(shopkeeper.getId());
+-		assert !shopkeepersToDelete.contains(shopkeeper);
+-		dirtyShopkeepers.add(shopkeeper);
++		synchronized (this) {
++			if (!shopkeeper.isValid()) return;
++			if (unsavedDeletedShopkeepers.contains(shopkeeper.getId())
++					|| shopkeepersToDelete.contains(shopkeeper)) return;
++			dirtyShopkeepers.add(shopkeeper);
++			if (!saveTask.isRunning()) {
++				unsavedShopkeepers.remove(shopkeeper.getId());
++			}
++			if (SchedulerUtils.isFolia()) {
++				dirtyRevisions.put(shopkeeper, ++snapshotRevision);
++				readySnapshots.remove(shopkeeper);
++			}
++		}
++		if (SchedulerUtils.isFolia()) this.captureSnapshot(shopkeeper);
++	}
+ 
+-		// Remove the shopkeeper from the unsavedShopkeepers: It's either dirty or unsaved.
+-		if (!saveTask.isRunning()) {
+-			unsavedShopkeepers.remove(shopkeeper.getId());
++	private void captureSnapshot(AbstractShopkeeper shopkeeper) {
++		var location = shopkeeper.getLocation();
++		if (location != null && !SchedulerUtils.owns(location)) {
++			synchronized (this) {
++				if (!dirtyRevisions.containsKey(shopkeeper) || !pendingSnapshots.add(shopkeeper)) return;
++			}
++			if (SchedulerUtils.runAtOrOmit(plugin, location, () -> {
++				this.removePendingSnapshot(shopkeeper);
++				this.captureSnapshot(shopkeeper);
++			}) == null) {
++				this.removePendingSnapshot(shopkeeper);
++			}
++			return;
++		}
++
++		Long revision;
++		synchronized (this) {
++			revision = dirtyRevisions.get(shopkeeper);
+ 		}
+-		// Else: The save task's post-processing will clean up the unsavedShopkeepers (if
+-		// necessary).
++		if (revision == null) return;
++
++		var snapshot = DataContainer.create();
++		try {
++			var data = ShopkeeperData.ofNonNull(snapshot);
++			shopkeeper.save(data, false);
++			data.set(AbstractShopkeeper.ID.getUnvalidatedSaver(), null);
++		} catch (RuntimeException e) {
++			Log.warning(shopkeeper.getLogPrefix() + "Could not snapshot shopkeeper data.", e);
++			return;
++		}
++
++		boolean saveRequested;
++		synchronized (this) {
++			if (!revision.equals(dirtyRevisions.get(shopkeeper))) return;
++			readySnapshots.put(shopkeeper, snapshot);
++			saveRequested = pendingSaveRequest;
++		}
++		if (saveRequested) this.saveDelayed();
++	}
++
++	private synchronized void removePendingSnapshot(AbstractShopkeeper shopkeeper) {
++		pendingSnapshots.remove(shopkeeper);
+ 	}
+ 
+ 	/**
+@@ -795,7 +840,7 @@ public class SKShopkeeperStorage implements ShopkeeperStorage {
+ 	 * 
+ 	 * @return the number of shopkeeper with unsaved changes to their data
+ 	 */
+-	public int getUnsavedDirtyShopkeepersCount() {
++	public synchronized int getUnsavedDirtyShopkeepersCount() {
+ 		int count = dirtyShopkeepers.size() + unsavedShopkeepers.size();
+ 		if (saveTask.isRunning()) {
+ 			// These Sets of shopkeepers might overlap, so we need to avoid counting their common
+@@ -832,7 +877,7 @@ public class SKShopkeeperStorage implements ShopkeeperStorage {
+ 		this.savingDisabled = false;
+ 	}
+ 
+-	private void requestSave() {
++	private synchronized void requestSave() {
+ 		pendingSaveRequest = true;
+ 	}
+ 
+@@ -846,7 +891,7 @@ public class SKShopkeeperStorage implements ShopkeeperStorage {
+ 	}
+ 
+ 	@Override
+-	public void saveDelayed() {
++	public synchronized void saveDelayed() {
+ 		this.requestSave();
+ 		if (Settings.saveInstantly && delayedSaveTask == null) {
+ 			new DelayedSaveTask().start();
+@@ -862,7 +907,9 @@ public class SKShopkeeperStorage implements ShopkeeperStorage {
+ 
+ 		@Override
+ 		public void run() {
+-			delayedSaveTask = null;
++			synchronized (SKShopkeeperStorage.this) {
++				delayedSaveTask = null;
++			}
+ 			saveIfDirty();
+ 		}
+ 	}
+@@ -887,6 +934,11 @@ public class SKShopkeeperStorage implements ShopkeeperStorage {
+ 	}
+ 
+ 	private void doSave(boolean async) {
++		if (SchedulerUtils.isFolia() && plugin.isEnabled() && !Bukkit.isGlobalTickThread()) {
++			SchedulerUtils.runTaskOrOmit(plugin, () -> this.doSave(true));
++			return;
++		}
++
+ 		if (savingDisabled) {
+ 			Log.warning("Skipping save, because saving got disabled.");
+ 			return;
+@@ -942,6 +994,12 @@ public class SKShopkeeperStorage implements ShopkeeperStorage {
+ 
+ 		@Override
+ 		protected void prepare() {
++			synchronized (SKShopkeeperStorage.this) {
++				this.prepareStorage();
++			}
++		}
++
++		private void prepareStorage() {
+ 			// Stop any active delayed save task:
+ 			if (delayedSaveTask != null) {
+ 				delayedSaveTask.cancel();
+@@ -972,8 +1030,20 @@ public class SKShopkeeperStorage implements ShopkeeperStorage {
+ 
+ 		private void saveShopkeeper(AbstractShopkeeper shopkeeper) {
+ 			// Note: The shopkeeper might no longer be valid (loaded).
+-			assert shopkeeper.isDirty();
+ 			String key = String.valueOf(shopkeeper.getId());
++			if (SchedulerUtils.isFolia() && plugin.isEnabled()) {
++				var snapshot = readySnapshots.remove(shopkeeper);
++				if (snapshot == null) {
++					failedToSave.add(shopkeeper);
++					pendingSaveRequest = true;
++				} else {
++					saveData.createContainer(key).setAll(snapshot.getValuesCopy());
++					dirtyRevisions.remove(shopkeeper);
++					shopkeeper.onSave();
++				}
++				return;
++			}
++
+ 			Object previousData = saveData.get(key);
+ 			// This replaces the previous shopkeeper data:
+ 			ShopkeeperData newData = ShopkeeperData.ofNonNull(saveData.createContainer(key));
+@@ -1104,6 +1174,12 @@ public class SKShopkeeperStorage implements ShopkeeperStorage {
+ 
+ 		@Override
+ 		protected void syncCallback() {
++			synchronized (SKShopkeeperStorage.this) {
++				this.finishSave();
++			}
++		}
++
++		private void finishSave() {
+ 			// Print debug info:
+ 			printDebugInfo();
+ 
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/ui/UIHelpers.java b/modules/main/src/main/java/com/nisovin/shopkeepers/ui/UIHelpers.java
+index 3fa2bdb0..a7d93313 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/ui/UIHelpers.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/ui/UIHelpers.java
+@@ -17,7 +17,7 @@ public final class UIHelpers {
+ 	// The delay is for example required during the handling of inventory drag events, because the
+ 	// cancelled drag event resets the cursor afterwards.
+ 	public static void swapCursorDelayed(InventoryView view, int rawSlot) {
+-		SchedulerUtils.runTaskOrOmit(ShopkeepersPlugin.getInstance(), () -> {
++		SchedulerUtils.runForEntityOrOmit(ShopkeepersPlugin.getInstance(), view.getPlayer(), () -> {
+ 			// Check that the player still has the same view open and then freshly get and check the
+ 			// involved items to make sure that players don't abuse this delay:
+ 			if (view.getPlayer().getOpenInventory() != view) return;
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/ui/equipmentEditor/EquipmentEditorView.java b/modules/main/src/main/java/com/nisovin/shopkeepers/ui/equipmentEditor/EquipmentEditorView.java
+index c131e7af..624fbefc 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/ui/equipmentEditor/EquipmentEditorView.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/ui/equipmentEditor/EquipmentEditorView.java
+@@ -196,7 +196,7 @@ public class EquipmentEditorView extends View {
+ 
+ 		if (rightClick) {
+ 			// Clear the equipment slot:
+-			SchedulerUtils.runTaskOrOmit(ShopkeepersPlugin.getInstance(), () -> {
++			SchedulerUtils.runForEntityOrOmit(ShopkeepersPlugin.getInstance(), view.getPlayer(), () -> {
+ 				if (!this.isOpen() || this.abortIfContextInvalid()) return;
+ 
+ 				inventory.setItem(rawSlot, this.toEditorEquipmentItem(equipmentSlot, null));
+@@ -209,7 +209,7 @@ public class EquipmentEditorView extends View {
+ 		if (leftClick && !ItemUtils.isEmpty(cursorClone)) {
+ 			assert cursorClone != null;
+ 			// Place the item from the cursor:
+-			SchedulerUtils.runTaskOrOmit(ShopkeepersPlugin.getInstance(), () -> {
++			SchedulerUtils.runForEntityOrOmit(ShopkeepersPlugin.getInstance(), view.getPlayer(), () -> {
+ 				if (!this.isOpen() || this.abortIfContextInvalid()) return;
+ 
+ 				cursorClone.setAmount(1);
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/ui/lib/UIListener.java b/modules/main/src/main/java/com/nisovin/shopkeepers/ui/lib/UIListener.java
+index a00c2f3e..370411de 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/ui/lib/UIListener.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/ui/lib/UIListener.java
+@@ -62,7 +62,7 @@ class UIListener implements Listener {
+ 	// that event handlers are supposed to not invoke any operations that might close the player's
+ 	// current inventory view. However, in order to guard against plugins that ignore this Bukkit
+ 	// API note, we check if the view is still valid and skip the late event handling if it is not.
+-	private final Deque<Object> eventHandlerStack = new ArrayDeque<>();
++	private final ThreadLocal<Deque<Object>> eventHandlerStack = ThreadLocal.withInitial(ArrayDeque::new);
+ 
+ 	UIListener(Plugin plugin, UISessionManager uiSessionManager) {
+ 		Validate.notNull(plugin, "plugin is null");
+@@ -88,7 +88,7 @@ class UIListener implements Listener {
+ 	// listener and accounted for in the eventHandlerStack, our newly registered event handlers
+ 	// won't be called yet for this particular event instance, not even during the late event
+ 	// priority phase.
+-	void registerEventType(Class<? extends InventoryEvent> eventClass) {
++	synchronized void registerEventType(Class<? extends InventoryEvent> eventClass) {
+ 		Validate.notNull(eventClass, "eventClass is null");
+ 		if (handledEventTypes.contains(eventClass)) return; // Already handled
+ 		Class<? extends Event> registrationClass = EventUtils.getEventRegistrationClass(eventClass);
+@@ -142,12 +142,14 @@ class UIListener implements Listener {
+ 		}
+ 
+ 		// Keep track of the handling view:
+-		eventHandlerStack.push(view != null ? view : NO_VIEW);
++		eventHandlerStack.get().push(view != null ? view : NO_VIEW);
+ 	}
+ 
+ 	private void onInventoryEventLate(InventoryEvent event) {
+ 		// Not expected to be empty:
+-		Object handlingView = Unsafe.assertNonNull(eventHandlerStack.pop());
++		var stack = eventHandlerStack.get();
++		Object handlingView = Unsafe.assertNonNull(stack.pop());
++		if (stack.isEmpty()) eventHandlerStack.remove();
+ 		if (handlingView == NO_VIEW) return; // Ignore the event
+ 
+ 		View view = (View) handlingView;
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/ui/lib/UISessionManager.java b/modules/main/src/main/java/com/nisovin/shopkeepers/ui/lib/UISessionManager.java
+index 37fc7d5c..ce3dff54 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/ui/lib/UISessionManager.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/ui/lib/UISessionManager.java
+@@ -3,10 +3,10 @@ package com.nisovin.shopkeepers.ui.lib;
+ import java.util.ArrayList;
+ import java.util.Collection;
+ import java.util.Collections;
+-import java.util.HashMap;
+ import java.util.List;
+ import java.util.Map;
+ import java.util.UUID;
++import java.util.concurrent.ConcurrentHashMap;
+ 
+ import org.bukkit.Bukkit;
+ import org.bukkit.entity.Player;
+@@ -68,7 +68,7 @@ public final class UISessionManager {
+ 	private final UIListener uiListener;
+ 
+ 	// Player id -> View
+-	private final Map<UUID, View> uiSessions = new HashMap<>();
++	private final Map<UUID, View> uiSessions = new ConcurrentHashMap<>();
+ 	private final Collection<? extends View> uiSessionsView
+ 			= Collections.unmodifiableCollection(uiSessions.values());
+ 
+@@ -113,6 +113,11 @@ public final class UISessionManager {
+ 	) {
+ 		Validate.notNull(viewProvider, "viewProvider is null");
+ 		Validate.notNull(player, "player is null");
++		if (!SchedulerUtils.owns(player)) {
++			return SchedulerUtils.runForEntityOrOmit(plugin, player,
++					() -> this.requestUI(viewProvider, player, silentRequest, uiState)) != null;
++		}
++
+ 		UIType uiType = viewProvider.getUIType();
+ 		String uiIdentifier = uiType.getIdentifier();
+ 		String playerName = player.getName();
+@@ -275,6 +280,18 @@ public final class UISessionManager {
+ 		if (!uiSession.isValid()) return;
+ 
+ 		Player player = uiSession.getPlayer();
++		if (!SchedulerUtils.owns(player)) {
++			uiSession.deactivateUI();
++			if (plugin.isEnabled()) {
++				SchedulerUtils.runForEntityOrOmit(plugin, player, () -> this.abort(uiSession));
++			} else {
++				// Folia closes inventories while shutting down the player regions.
++				uiSessions.remove(player.getUniqueId(), uiSession);
++			}
++			return;
++		}
++
++		if (uiSessions.get(player.getUniqueId()) != uiSession) return;
+ 		this.endUISession(player, null);
+ 		player.closeInventory();
+ 	}
+@@ -299,11 +316,7 @@ public final class UISessionManager {
+ 		Validate.notNull(contextObject, "context is null");
+ 
+ 		// Deactivate currently active UIs for this subject:
+-		this.deactivateUIsForContext(contextObject);
+-
+-		SchedulerUtils.runTaskOrOmit(plugin, () -> {
+-			this.abortUISessionsForContext(contextObject);
+-		});
++		this.getUISessionsForContext(contextObject).forEach(View::abortDelayed);
+ 	}
+ 
+ 	public void abortUISessionsForContextDelayed(Object contextObject, UIType uiType) {
+@@ -311,29 +324,7 @@ public final class UISessionManager {
+ 		Validate.notNull(uiType, "uiType is null");
+ 
+ 		// Deactivate currently active UIs for this subject:
+-		this.deactivateUIsForContext(contextObject, uiType);
+-
+-		SchedulerUtils.runTaskOrOmit(plugin, () -> {
+-			this.abortUISessionsForContext(contextObject, uiType);
+-		});
+-	}
+-
+-	private void deactivateUIsForContext(Object contextObject) {
+-		assert contextObject != null;
+-		uiSessionsView.forEach(uiSession -> {
+-			if (uiSession.getContext().getObject() == contextObject) {
+-				uiSession.deactivateUI();
+-			}
+-		});
++		this.getUISessionsForContext(contextObject, uiType).forEach(View::abortDelayed);
+ 	}
+ 
+-	private void deactivateUIsForContext(Object contextObject, UIType uiType) {
+-		assert contextObject != null;
+-		uiSessionsView.forEach(uiSession -> {
+-			if (uiSession.getContext().getObject() == contextObject
+-					&& uiSession.getUIType() == uiType) {
+-				uiSession.deactivateUI();
+-			}
+-		});
+-	}
+ }
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/ui/lib/View.java b/modules/main/src/main/java/com/nisovin/shopkeepers/ui/lib/View.java
+index 5a7cb4e1..b5d6ddeb 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/ui/lib/View.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/ui/lib/View.java
+@@ -51,8 +51,8 @@ public abstract class View implements UISession {
+ 	private final Player player;
+ 	private final UIState initialUIState;
+ 
+-	private boolean valid = true;
+-	private boolean uiActive = true;
++	private volatile boolean valid = true;
++	private volatile boolean uiActive = true;
+ 
+ 	private @Nullable InventoryView inventoryView;
+ 
+@@ -207,7 +207,7 @@ public abstract class View implements UISession {
+ 		this.deactivateUI();
+ 
+ 		// This fails during plugin disable. However, all UIs will be closed anyway.
+-		SchedulerUtils.runTaskOrOmit(ShopkeepersPlugin.getInstance(), () -> {
++		SchedulerUtils.runForEntityOrOmit(ShopkeepersPlugin.getInstance(), player, () -> {
+ 			if (!this.isValid()) return;
+ 
+ 			this.close();
+@@ -234,7 +234,7 @@ public abstract class View implements UISession {
+ 		this.deactivateUI();
+ 
+ 		// This fails during plugin disable. However, all UIs will be closed anyway.
+-		SchedulerUtils.runTaskOrOmit(ShopkeepersPlugin.getInstance(), () -> {
++		SchedulerUtils.runForEntityOrOmit(ShopkeepersPlugin.getInstance(), player, () -> {
+ 			if (!this.isValid()) return;
+ 			this.abort();
+ 			if (task != null) {
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/util/bukkit/EntityUtils.java b/modules/main/src/main/java/com/nisovin/shopkeepers/util/bukkit/EntityUtils.java
+index 1973e6a9..5d9c316c 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/util/bukkit/EntityUtils.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/util/bukkit/EntityUtils.java
+@@ -43,7 +43,6 @@ public final class EntityUtils {
+ 	private static final double GROUND_DISTANCE_CHECK_RANGE = 1.96D;
+ 
+ 	// Temporarily re-used location object:
+-	private static final Location SHARED_LOCATION = new Location(null, 0, 0, 0);
+ 
+ 	private static final Set<Material> LAVA = Collections.singleton(Material.LAVA);
+ 
+@@ -74,7 +73,7 @@ public final class EntityUtils {
+ 	public static @Nullable Location getStandingLocation(EntityType entityType, Block block) {
+ 		try {
+ 			// We check for collisions from slightly below the top of the block:
+-			Location location = Unsafe.assertNonNull(block.getLocation(SHARED_LOCATION))
++			Location location = Unsafe.assertNonNull(block.getLocation())
+ 					.add(0.5, GROUND_DISTANCE_CHECK_OFFSET, 0.5);
+ 
+ 			double distanceToGround = WorldUtils.getCollisionDistanceToGround(
+@@ -93,7 +92,6 @@ public final class EntityUtils {
+ 			return location.clone();
+ 		} finally {
+ 			// Cleanup temporarily used location
+-			SHARED_LOCATION.setWorld(null);
+ 		}
+ 	}
+ 
+@@ -269,15 +267,15 @@ public final class EntityUtils {
+ 		Player nearestPlayer = null;
+ 		double nearestDistanceSq = Double.MAX_VALUE;
+ 		for (Player player : world.getPlayers()) {
+-			Location playerLocation = Unsafe.assertNonNull(player.getLocation(SHARED_LOCATION));
+-			double distanceSq = LocationUtils.getDistanceSquared(playerLocation, location);
++			if (!SchedulerUtils.owns(player)) continue;
++			Location playerLocation = Unsafe.assertNonNull(player.getLocation());
++			double distanceSq = LocationUtils.getSafeDistanceSquared(playerLocation, location);
+ 			if (distanceSq <= radiusSq
+ 					&& distanceSq < nearestDistanceSq
+ 					&& filter.test(player)) {
+ 				nearestPlayer = player;
+ 				nearestDistanceSq = distanceSq;
+ 			}
+-			SHARED_LOCATION.setWorld(null); // Reset
+ 		}
+ 		return nearestPlayer;
+ 	}
+@@ -298,12 +296,12 @@ public final class EntityUtils {
+ 		double radiusSq = radius * radius;
+ 		world.getPlayers().forEach(player -> {
+ 			assert player != null;
+-			Location playerLocation = Unsafe.assertNonNull(player.getLocation(SHARED_LOCATION));
+-			if (LocationUtils.getDistanceSquared(playerLocation, location) <= radiusSq
++			if (!SchedulerUtils.owns(player)) return;
++			Location playerLocation = Unsafe.assertNonNull(player.getLocation());
++			if (LocationUtils.getSafeDistanceSquared(playerLocation, location) <= radiusSq
+ 					&& filter.test(Unsafe.assertNonNull(player))) {
+ 				players.add(player);
+ 			}
+-			SHARED_LOCATION.setWorld(null); // Reset
+ 		});
+ 		return players;
+ 	}
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/util/bukkit/SchedulerUtils.java b/modules/main/src/main/java/com/nisovin/shopkeepers/util/bukkit/SchedulerUtils.java
+index 93c779cb..7ba0d81d 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/util/bukkit/SchedulerUtils.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/util/bukkit/SchedulerUtils.java
+@@ -1,9 +1,9 @@
+ package com.nisovin.shopkeepers.util.bukkit;
+ 
+-import java.util.concurrent.CompletableFuture;
++import java.util.IdentityHashMap;
++import java.util.Map;
+ import java.util.concurrent.Executor;
+ import java.util.concurrent.TimeUnit;
+-import java.util.function.Supplier;
+ import java.util.logging.Logger;
+ 
+ import org.bukkit.Bukkit;
+@@ -27,6 +27,45 @@ import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
+  */
+ public final class SchedulerUtils {
+ 
++	private static final boolean FOLIA = detectFolia();
++
++	private static boolean detectFolia() {
++		try {
++			Class.forName("io.papermc.paper.threadedregions.RegionizedServer", false,
++					SchedulerUtils.class.getClassLoader());
++			return true;
++		} catch (ClassNotFoundException e) {
++			return false;
++		}
++	}
++
++	public static boolean isFolia() {
++		return FOLIA;
++	}
++
++	public static boolean owns(Location location) {
++		return !FOLIA || Bukkit.isOwnedByCurrentRegion(location);
++	}
++
++	public static boolean owns(Entity entity) {
++		return !FOLIA || Bukkit.isOwnedByCurrentRegion(entity);
++	}
++
++	// Ownership is checked again by the scheduler if an entity changes regions.
++	public static void runOnEntity(Plugin plugin, Entity entity, Runnable task, Runnable retired) {
++		if (!plugin.isEnabled()) {
++			retired.run();
++		} else if (FOLIA ? Bukkit.isOwnedByCurrentRegion(entity) : Bukkit.isPrimaryThread()) {
++			task.run();
++		} else if (runForEntityOrOmit(plugin, entity, task, retired) == null) {
++			retired.run();
++		}
++	}
++
++	public static void runOnEntity(Plugin plugin, Entity entity, Runnable task) {
++		runOnEntity(plugin, entity, task, () -> {});
++	}
++
+ 	public static Executor createSyncExecutor(Plugin plugin) {
+ 		return (runnable) -> runOnMainThreadOrOmit(plugin, runnable);
+ 	}
+@@ -35,11 +74,31 @@ public final class SchedulerUtils {
+ 		return (runnable) -> runAsyncTaskOrOmit(plugin, runnable);
+ 	}
+ 
+-	// Folia does not expose the set of active async workers. Task completion is coordinated through
+-	// awaitAsyncTasksCompletion during disable instead.
++	// Paperweight/Folia do not expose active async workers through their scheduler API.
++	private static final Map<Plugin, Integer> activeAsyncTasks = new IdentityHashMap<>();
++
+ 	public static int getActiveAsyncTasks(Plugin plugin) {
+ 		Validate.notNull(plugin, "plugin is null");
+-		return 0;
++		synchronized (activeAsyncTasks) {
++			return activeAsyncTasks.getOrDefault(plugin, 0);
++		}
++	}
++
++	private static void runTrackedAsync(Plugin plugin, Runnable task) {
++		synchronized (activeAsyncTasks) {
++			if (!plugin.isEnabled()) return;
++			activeAsyncTasks.merge(plugin, 1, Integer::sum);
++		}
++		try {
++			task.run();
++		} finally {
++			synchronized (activeAsyncTasks) {
++				int remaining = activeAsyncTasks.getOrDefault(plugin, 1) - 1;
++				if (remaining == 0) activeAsyncTasks.remove(plugin);
++				else activeAsyncTasks.put(plugin, remaining);
++				activeAsyncTasks.notifyAll();
++			}
++		}
+ 	}
+ 
+ 	private static void validatePluginTask(Plugin plugin, Runnable task) {
+@@ -100,7 +159,18 @@ public final class SchedulerUtils {
+ 		validatePluginTask(plugin, task);
+ 		Validate.notNull(entity, "entity is null");
+ 		if (!plugin.isEnabled()) return null;
+-		return entity.getScheduler().run(plugin, scheduled -> task.run(), null);
++		return runForEntityOrOmit(plugin, entity, task, null);
++	}
++
++	public static @Nullable ScheduledTask runForEntityOrOmit(
++			Plugin plugin, Entity entity, Runnable task, @Nullable Runnable retired
++	) {
++		if (!plugin.isEnabled()) return null;
++		try {
++			return entity.getScheduler().run(plugin, scheduled -> task.run(), retired);
++		} catch (IllegalPluginAccessException e) {
++			return null;
++		}
+ 	}
+ 
+ 	public static @Nullable ScheduledTask runForEntityLaterOrOmit(
+@@ -112,7 +182,11 @@ public final class SchedulerUtils {
+ 		validatePluginTask(plugin, task);
+ 		Validate.notNull(entity, "entity is null");
+ 		if (!plugin.isEnabled()) return null;
+-		return entity.getScheduler().runDelayed(plugin, scheduled -> task.run(), null, Math.max(1L, delay));
++		try {
++			return entity.getScheduler().runDelayed(plugin, scheduled -> task.run(), null, Math.max(1L, delay));
++		} catch (IllegalPluginAccessException e) {
++			return null;
++		}
+ 	}
+ 
+ 	public static @Nullable ScheduledTask runForEntityTimerOrOmit(
+@@ -125,8 +199,12 @@ public final class SchedulerUtils {
+ 		validatePluginTask(plugin, task);
+ 		Validate.notNull(entity, "entity is null");
+ 		if (!plugin.isEnabled()) return null;
+-		return entity.getScheduler().runAtFixedRate(plugin, scheduled -> task.run(), null,
+-				Math.max(1L, delay), Math.max(1L, period));
++		try {
++			return entity.getScheduler().runAtFixedRate(plugin, scheduled -> task.run(), null,
++					Math.max(1L, delay), Math.max(1L, period));
++		} catch (IllegalPluginAccessException e) {
++			return null;
++		}
+ 	}
+ 
+ 	// REGION (a location's owning region)
+@@ -135,7 +213,11 @@ public final class SchedulerUtils {
+ 		validatePluginTask(plugin, task);
+ 		Validate.notNull(location, "location is null");
+ 		if (!plugin.isEnabled()) return null;
+-		return Bukkit.getRegionScheduler().run(plugin, location, scheduled -> task.run());
++		try {
++			return Bukkit.getRegionScheduler().run(plugin, location, scheduled -> task.run());
++		} catch (IllegalPluginAccessException e) {
++			return null;
++		}
+ 	}
+ 
+ 	public static @Nullable ScheduledTask runAtLaterOrOmit(
+@@ -147,7 +229,11 @@ public final class SchedulerUtils {
+ 		validatePluginTask(plugin, task);
+ 		Validate.notNull(location, "location is null");
+ 		if (!plugin.isEnabled()) return null;
+-		return Bukkit.getRegionScheduler().runDelayed(plugin, location, scheduled -> task.run(), Math.max(1L, delay));
++		try {
++			return Bukkit.getRegionScheduler().runDelayed(plugin, location, scheduled -> task.run(), Math.max(1L, delay));
++		} catch (IllegalPluginAccessException e) {
++			return null;
++		}
+ 	}
+ 
+ 	public static @Nullable ScheduledTask runAtTimerOrOmit(
+@@ -160,8 +246,12 @@ public final class SchedulerUtils {
+ 		validatePluginTask(plugin, task);
+ 		Validate.notNull(location, "location is null");
+ 		if (!plugin.isEnabled()) return null;
+-		return Bukkit.getRegionScheduler().runAtFixedRate(plugin, location, scheduled -> task.run(),
+-				Math.max(1L, delay), Math.max(1L, period));
++		try {
++			return Bukkit.getRegionScheduler().runAtFixedRate(plugin, location, scheduled -> task.run(),
++					Math.max(1L, delay), Math.max(1L, period));
++		} catch (IllegalPluginAccessException e) {
++			return null;
++		}
+ 	}
+ 
+ 	// ASYNC
+@@ -180,8 +270,8 @@ public final class SchedulerUtils {
+ 		try {
+ 			long delayMillis = Math.max(0L, delay * 50L);
+ 			return delayMillis <= 0L
+-					? Bukkit.getAsyncScheduler().runNow(plugin, scheduled -> task.run())
+-					: Bukkit.getAsyncScheduler().runDelayed(plugin, scheduled -> task.run(),
++					? Bukkit.getAsyncScheduler().runNow(plugin, scheduled -> runTrackedAsync(plugin, task))
++					: Bukkit.getAsyncScheduler().runDelayed(plugin, scheduled -> runTrackedAsync(plugin, task),
+ 							delayMillis, TimeUnit.MILLISECONDS);
+ 		} catch (IllegalPluginAccessException e) {
+ 			return null;
+@@ -197,31 +287,13 @@ public final class SchedulerUtils {
+ 		validatePluginTask(plugin, task);
+ 		if (!plugin.isEnabled()) return null;
+ 		try {
+-			return Bukkit.getAsyncScheduler().runAtFixedRate(plugin, scheduled -> task.run(),
++			return Bukkit.getAsyncScheduler().runAtFixedRate(plugin, scheduled -> runTrackedAsync(plugin, task),
+ 					Math.max(0L, delay * 50L), Math.max(50L, period * 50L), TimeUnit.MILLISECONDS);
+ 		} catch (IllegalPluginAccessException e) {
+ 			return null;
+ 		}
+ 	}
+ 
+-	/** Runs the supplier synchronously on the global region and blocks until it returns. */
+-	public static <T> T callSync(Plugin plugin, Supplier<T> supplier) {
+-		Validate.notNull(plugin, "plugin is null");
+-		Validate.notNull(supplier, "supplier is null");
+-		if (Bukkit.isGlobalTickThread()) {
+-			return supplier.get();
+-		}
+-		CompletableFuture<T> future = new CompletableFuture<>();
+-		Bukkit.getGlobalRegionScheduler().execute(plugin, () -> {
+-			try {
+-				future.complete(supplier.get());
+-			} catch (Throwable t) {
+-				future.completeExceptionally(t);
+-			}
+-		});
+-		return future.join();
+-	}
+-
+ 	/** Awaits the completion of tracked async tasks; Folia has no worker introspection. */
+ 	public static int awaitAsyncTasksCompletion(
+ 			Plugin plugin,
+@@ -230,7 +302,21 @@ public final class SchedulerUtils {
+ 	) {
+ 		Validate.notNull(plugin, "plugin is null");
+ 		Validate.isTrue(asyncTasksTimeoutSeconds >= 0, "asyncTasksTimeoutSeconds cannot be negative");
+-		return getActiveAsyncTasks(plugin);
++		long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(asyncTasksTimeoutSeconds);
++		synchronized (activeAsyncTasks) {
++			int remaining;
++			while ((remaining = activeAsyncTasks.getOrDefault(plugin, 0)) > 0) {
++				long nanos = deadline - System.nanoTime();
++				if (nanos <= 0) break;
++				try {
++					TimeUnit.NANOSECONDS.timedWait(activeAsyncTasks, nanos);
++				} catch (InterruptedException e) {
++					Thread.currentThread().interrupt();
++					break;
++				}
++			}
++			return remaining;
++		}
+ 	}
+ 
+ 	private SchedulerUtils() {
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/util/bukkit/SingletonTask.java b/modules/main/src/main/java/com/nisovin/shopkeepers/util/bukkit/SingletonTask.java
+index 4574d31d..09c58b2d 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/util/bukkit/SingletonTask.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/util/bukkit/SingletonTask.java
+@@ -66,7 +66,7 @@ public abstract class SingletonTask {
+ 	// current and pending executions to complete.
+ 	private final Object executionLock = new Object();
+ 
+-	private State state = State.NOT_RUNNING;
++	private volatile State state = State.NOT_RUNNING;
+ 	// The Bukkit task asynchronously executing this task. Only relevant for async executions.
+ 	private @Nullable ScheduledTask asyncTask = null;
+ 	// The (internal) callbacks of the current execution:
+@@ -103,7 +103,6 @@ public abstract class SingletonTask {
+ 	 * @return <code>true</code> if an execution is in progress
+ 	 */
+ 	public final boolean isRunning() {
+-		assert Bukkit.isPrimaryThread();
+ 		return (state != State.NOT_RUNNING);
+ 	}
+ 
+@@ -113,7 +112,6 @@ public abstract class SingletonTask {
+ 	 * @return <code>true</code> if there is an execution that is currently being post-processed
+ 	 */
+ 	public final boolean isPostProcessing() {
+-		assert Bukkit.isPrimaryThread();
+ 		return (state == State.SYNC_CALLBACK);
+ 	}
+ 
+@@ -135,8 +133,9 @@ public abstract class SingletonTask {
+ 	}
+ 
+ 	private void validateMainThreadAndNotWithinExecution() {
+-		Validate.State.isTrue(Bukkit.isPrimaryThread(),
+-				"This operation has to be called from the main thread!");
++		Validate.State.isTrue(Bukkit.isPrimaryThread()
++				|| (SchedulerUtils.isFolia() && (Bukkit.isGlobalTickThread() || !plugin.isEnabled())),
++				"This operation has to be called from the server lifecycle or global thread!");
+ 		if (this.isWithinSyncExecution()) {
+ 			throw Validate.State.error(
+ 					"This operation is not allowed to be called from within the task's execution!"
+@@ -488,7 +487,7 @@ public abstract class SingletonTask {
+ 				lockAcquireDurationMillis = localLockAcquireDurationMillis;
+ 
+ 				// Actual execution:
+-				this.doExecuteTask();
++				this.doExecuteTask(true);
+ 			}
+ 		} else {
+ 			// Synchronous execution:
+@@ -496,12 +495,12 @@ public abstract class SingletonTask {
+ 			lockAcquireDurationMillis = 0L;
+ 
+ 			// Actual execution:
+-			this.doExecuteTask();
++			this.doExecuteTask(false);
+ 		}
+ 	}
+ 
+ 	// Potentially run asynchronously.
+-	private void doExecuteTask() {
++	private void doExecuteTask(boolean asynchronous) {
+ 		// Execution has started:
+ 		state = State.EXECUTING;
+ 		final long executionStartTimeNanos = System.nanoTime();
+@@ -512,8 +511,12 @@ public abstract class SingletonTask {
+ 		// User execution:
+ 		this.execute();
+ 
+-		// Immediate (potentially async) callback:
+-		Unsafe.assertNonNull(internalCallback).run();
++		// A synchronous execution already owns the writer, including during Folia shutdown.
++		if (asynchronous) {
++			Unsafe.assertNonNull(internalCallback).run();
++		} else {
++			Unsafe.assertNonNull(internalSyncCallback).run();
++		}
+ 
+ 		final long executionEndTimeNanos = System.nanoTime();
+ 		executionDurationMillis = TimeUnit.NANOSECONDS.toMillis(
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/util/bukkit/TeleportHelper.java b/modules/main/src/main/java/com/nisovin/shopkeepers/util/bukkit/TeleportHelper.java
+index 2d088ea4..a2e5d7c0 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/util/bukkit/TeleportHelper.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/util/bukkit/TeleportHelper.java
+@@ -8,11 +8,13 @@ import java.util.List;
+ import java.util.Set;
+ import java.util.function.ToIntFunction;
+ 
++import org.bukkit.Bukkit;
+ import org.bukkit.Location;
+ import org.bukkit.Material;
+ import org.bukkit.World;
+ import org.bukkit.block.Block;
+ import org.bukkit.entity.Entity;
++import org.bukkit.entity.EntityType;
+ import org.bukkit.util.BoundingBox;
+ import org.checkerframework.checker.nullness.qual.NonNull;
+ import org.checkerframework.checker.nullness.qual.Nullable;
+@@ -70,7 +72,7 @@ public final class TeleportHelper {
+ 		AVOIDED_BLOCK_TYPES.add(Material.FARMLAND);
+ 	}
+ 
+-	// Gets dynamically re-sorted based on the preference function passed to #findSafeDestination.
++	// Candidate offsets, copied before sorting for each search.
+ 	private final @NonNull BlockLocation[] blockOffsets;
+ 
+ 	public TeleportHelper(int radiusXZ, int radiusY) {
+@@ -114,6 +116,13 @@ public final class TeleportHelper {
+ 			Location destination,
+ 			Entity entity,
+ 			ToIntFunction<BlockLocation> preference
++	) {
++		return this.findSafeDestination(destination, entity.getType(), entity.getBoundingBox(), preference);
++	}
++
++	public @Nullable Location findSafeDestination(
++			Location destination, EntityType entityType, BoundingBox boundingBox,
++			ToIntFunction<BlockLocation> preference
+ 	) {
+ 		Validate.notNull(destination, "destination");
+ 		World world = null;
+@@ -123,8 +132,9 @@ public final class TeleportHelper {
+ 		Validate.notNull(preference, "preference");
+ 
+ 		// Sort the candidate block location offsets based on the given preference function:
++		var orderedOffsets = blockOffsets.clone();
+ 		Arrays.sort(
+-				blockOffsets,
++				orderedOffsets,
+ 				Comparator.comparingInt(preference).thenComparingInt(this::getSortKey)
+ 		);
+ 
+@@ -132,23 +142,25 @@ public final class TeleportHelper {
+ 		final int destinationY = destination.getBlockY();
+ 		final int destinationZ = destination.getBlockZ();
+ 
+-		// Reused entity bounding box for checks against block collision shapes:
+-		var boundingBox = entity.getBoundingBox();
+-
+ 		// Check each candidate location in the order they are sorted:
+-		for (int i = 0; i < blockOffsets.length; i++) {
+-			var offset = blockOffsets[i];
++		for (var offset : orderedOffsets) {
+ 
+ 			// Skip if the caller prefers to skip this offset:
+ 			if (preference.applyAsInt(offset) == Integer.MAX_VALUE) continue;
+ 
++			if (SchedulerUtils.isFolia()) {
++				int x = (destinationX + offset.getX()) >> 4;
++				int z = (destinationZ + offset.getZ()) >> 4;
++				if (!Bukkit.isOwnedByCurrentRegion(world, x, z) || !world.isChunkLoaded(x, z)) continue;
++			}
++
+ 			var block = offset.getBlockAtOffset(
+ 					world,
+ 					destinationX,
+ 					destinationY,
+ 					destinationZ
+ 			);
+-			var teleportLocation = this.getSafeTeleportLocation(block, entity, boundingBox);
++			var teleportLocation = this.getSafeTeleportLocation(block, entityType, boundingBox);
+ 			if (teleportLocation != null) {
+ 				return teleportLocation;
+ 			}
+@@ -166,7 +178,7 @@ public final class TeleportHelper {
+ 	}
+ 
+ 	// boundingBox: Reused instance.
+-	private @Nullable Location getSafeTeleportLocation(Block block, Entity entity, BoundingBox boundingBox) {
++	private @Nullable Location getSafeTeleportLocation(Block block, EntityType entityType, BoundingBox boundingBox) {
+ 		// TODO If the entity bounding box spans multiple blocks, check all of the blocks below it?
+ 		Block blockBelow = block.getRelative(0, -1, 0);
+ 
+@@ -208,7 +220,7 @@ public final class TeleportHelper {
+ 
+ 		// TODO Collidable fluids (which liquids the entity can stand on): No effect currently since
+ 		// we always reject teleporting entities above of liquids currently.
+-		var location = EntityUtils.getStandingLocation(entity.getType(), block);
++		var location = EntityUtils.getStandingLocation(entityType, block);
+ 		if (location == null) {
+ 			debugUnsafeTeleportLocation(block, "No block to stand on!");
+ 			return null;
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/util/inventory/InventoryUtils.java b/modules/main/src/main/java/com/nisovin/shopkeepers/util/inventory/InventoryUtils.java
+index e7ea2112..0891b6c0 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/util/inventory/InventoryUtils.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/util/inventory/InventoryUtils.java
+@@ -1024,14 +1024,15 @@ public final class InventoryUtils {
+ 
+ 	public static void updateInventoryLater(Player player) {
+ 		Validate.notNull(player, "player is null");
+-		SchedulerUtils.runTaskOrOmit(ShopkeepersPlugin.getInstance(), player::updateInventory);
++		SchedulerUtils.runForEntityOrOmit(ShopkeepersPlugin.getInstance(), player, player::updateInventory);
+ 	}
+ 
+ 	// Only closes the player's open inventory view if it is still the specified view after the
+ 	// delay:
+ 	public static void closeInventoryDelayed(InventoryView inventoryView) {
+ 		Validate.notNull(inventoryView, "inventoryView is null");
+-		SchedulerUtils.runTaskOrOmit(ShopkeepersPlugin.getInstance(), () -> {
++		SchedulerUtils.runForEntityOrOmit(ShopkeepersPlugin.getInstance(),
++				inventoryView.getPlayer(), () -> {
+ 			InventoryView openInventoryView = inventoryView.getPlayer().getOpenInventory();
+ 			if (inventoryView == openInventoryView) {
+ 				inventoryView.close(); // Same as player.closeInventory()
+@@ -1041,19 +1042,7 @@ public final class InventoryUtils {
+ 
+ 	public static void closeInventoryDelayed(Player player) {
+ 		// Cast to Runnable to resolve ambiguity error when compiling against Paper-API:
+-		SchedulerUtils.runTaskOrOmit(ShopkeepersPlugin.getInstance(), (Runnable) player::closeInventory);
+-	}
+-
+-	// This can for example be used during the handling of inventory interaction events.
+-	public static void setItemDelayed(
+-			Inventory inventory,
+-			int slot,
+-			@ReadOnly @Nullable ItemStack itemStack
+-	) {
+-		Validate.notNull(inventory, "inventory is null");
+-		SchedulerUtils.runTaskOrOmit(ShopkeepersPlugin.getInstance(), () -> {
+-			inventory.setItem(slot, itemStack); // This copies the item internally
+-		});
++		SchedulerUtils.runForEntityOrOmit(ShopkeepersPlugin.getInstance(), player, (Runnable) player::closeInventory);
+ 	}
+ 
+ 	private InventoryUtils() {
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/util/java/CyclicCounter.java b/modules/main/src/main/java/com/nisovin/shopkeepers/util/java/CyclicCounter.java
+index 5053302a..a1df2dd8 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/util/java/CyclicCounter.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/util/java/CyclicCounter.java
+@@ -3,8 +3,6 @@ package com.nisovin.shopkeepers.util.java;
+ /**
+  * A counter that resets to a specified lower bound (inclusive) whenever its value reaches a
+  * specified upper bound (exclusive).
+- * <p>
+- * Not thread-safe.
+  */
+ public class CyclicCounter {
+ 
+@@ -60,7 +58,7 @@ public class CyclicCounter {
+ 	 * 
+ 	 * @return the current value
+ 	 */
+-	public int getValue() {
++	public synchronized int getValue() {
+ 		return value;
+ 	}
+ 
+@@ -71,7 +69,7 @@ public class CyclicCounter {
+ 	 *            the new value, has to be within the lower bound (inclusive) and the upper bound
+ 	 *            (exclusive)
+ 	 */
+-	public void setValue(int value) {
++	public synchronized void setValue(int value) {
+ 		Validate.isTrue(value >= lowerBound && value < upperBound, "value is out of bounds");
+ 		this.value = value;
+ 	}
+@@ -79,7 +77,7 @@ public class CyclicCounter {
+ 	/**
+ 	 * Resets this counter back to the {@code lower bound}.
+ 	 */
+-	public void reset() {
++	public synchronized void reset() {
+ 		value = lowerBound;
+ 	}
+ 
+@@ -91,7 +89,7 @@ public class CyclicCounter {
+ 	 * 
+ 	 * @return the current value prior to the increment
+ 	 */
+-	public int getAndIncrement() {
++	public synchronized int getAndIncrement() {
+ 		int currentValue = value;
+ 		int nextValue = currentValue + 1;
+ 		assert nextValue <= upperBound;
+@@ -111,13 +109,13 @@ public class CyclicCounter {
+ 	 * 
+ 	 * @return the new value after the increment
+ 	 */
+-	public int incrementAndGet() {
++	public synchronized int incrementAndGet() {
+ 		this.getAndIncrement();
+ 		return this.getValue();
+ 	}
+ 
+ 	@Override
+-	public String toString() {
++	public synchronized String toString() {
+ 		StringBuilder builder = new StringBuilder();
+ 		builder.append("CyclicCounter [lowerBound=");
+ 		builder.append(lowerBound);
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/util/taskqueue/TaskQueue.java b/modules/main/src/main/java/com/nisovin/shopkeepers/util/taskqueue/TaskQueue.java
+index a625ad0c..b8b79fab 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/util/taskqueue/TaskQueue.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/util/taskqueue/TaskQueue.java
+@@ -2,8 +2,9 @@ package com.nisovin.shopkeepers.util.taskqueue;
+ 
+ import com.nisovin.shopkeepers.util.bukkit.SchedulerUtils;
+ 
+-import java.util.ArrayDeque;
+ import java.util.Queue;
++import java.util.concurrent.ConcurrentLinkedQueue;
++import java.util.concurrent.atomic.AtomicInteger;
+ 
+ import org.bukkit.Bukkit;
+ import org.bukkit.plugin.Plugin;
+@@ -43,34 +44,11 @@ import com.nisovin.shopkeepers.util.java.Validate;
+  */
+ public abstract class TaskQueue<@NonNull T> implements TaskQueueStatistics {
+ 
+-	// Note: In comparison to a linked list, ArrayDeque is more cache friendly, requires one less
+-	// reference lookup to retrieve elements, and produces less objects and therefore garbage
+-	// collection overhead.
+-	// However, in order to more efficiently remove work units from the queue again (ArrayDeque has
+-	// to move elements when removing an element from the middle), an idea has been to set the
+-	// element to null and then ignore null elements when processing work units. Since ArrayDeque
+-	// doesn't support null elements, this would either require our own implementation of
+-	// ArrayDeque, or we would have to store separate 'Entry' objects which then hold the references
+-	// to the work units. To not wastefully create and throw away these Entry objects, a second
+-	// ArrayDeque could be used as cache for unused Entry objects.
+-	// However, this would negate some of the benefits of using an ArrayDeque in the first place:
+-	// It's less cache friendly (the Entry objects require their own memory and may be distributed
+-	// across the memory), and adding, removing, and retrieving elements is slightly more costly.
+-	// This has not yet been benchmarked (TODO), but taking the following additional considerations
+-	// into account (specific to how we use this queue though), we simply keep using ArrayDeque as
+-	// it is for now:
+-	// - Accessing (and searching through) elements is cache friendly.
+-	// - Moving array elements is highly optimized.
+-	// - We expect the queue to remain relatively small in size, so moving elements is probably not
+-	// that costly.
+-	// - We expect actual removals to occur relatively infrequently (whereas checking if the queue
+-	// contains an element that needs to be removed may occur comparatively more often).
+-
+ 	private final Plugin plugin;
+ 	private final int taskPeriodTicks;
+ 	private final int workUnitsPerExecution;
+-	private final Queue<@NonNull T> pending = new ArrayDeque<>();
+-	private int maxPending = 0;
++	private final Queue<@NonNull T> pending = new ConcurrentLinkedQueue<>();
++	private final AtomicInteger maxPending = new AtomicInteger();
+ 	private @Nullable ScheduledTask task = null;
+ 
+ 	/**
+@@ -111,7 +89,7 @@ public abstract class TaskQueue<@NonNull T> implements TaskQueueStatistics {
+ 		pending.forEach(this::onRemoval);
+ 		pending.clear();
+ 		this.stopTask();
+-		maxPending = 0;
++		maxPending.set(0);
+ 	}
+ 
+ 	// WORK UNITS
+@@ -124,16 +102,9 @@ public abstract class TaskQueue<@NonNull T> implements TaskQueueStatistics {
+ 	 */
+ 	public void add(@NonNull T workUnit) {
+ 		assert workUnit != null; // Also checked by queue already
+-		pending.add(workUnit);
+-
+-		// Update max pending:
+-		int size = pending.size();
+-		if (size > maxPending) {
+-			maxPending = size;
+-		}
+-
+-		// Callback for subclasses:
+ 		this.onAdded(workUnit);
++		pending.add(workUnit);
++		maxPending.accumulateAndGet(pending.size(), Math::max);
+ 	}
+ 
+ 	/**
+@@ -178,7 +149,7 @@ public abstract class TaskQueue<@NonNull T> implements TaskQueueStatistics {
+ 
+ 	@Override
+ 	public int getMaxPendingCount() {
+-		return maxPending;
++		return maxPending.get();
+ 	}
+ 
+ 	// TASK
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/util/timer/Timer.java b/modules/main/src/main/java/com/nisovin/shopkeepers/util/timer/Timer.java
+index 52dc3cc2..6dd0deef 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/util/timer/Timer.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/util/timer/Timer.java
+@@ -79,38 +79,37 @@ public class Timer implements Timings {
+ 		started = false;
+ 		paused = false;
+ 
+-		// Update the timings:
+-		counter++;
+-		totalTimeNanos += elapsedTimeNanos;
++		this.recordNanos(elapsedTimeNanos);
++	}
+ 
+-		// Update the max timing:
+-		if (elapsedTimeNanos > maxTimeNanos) {
+-			maxTimeNanos = elapsedTimeNanos;
+-		}
++	public synchronized void recordNanos(long elapsedNanos) {
++		counter++;
++		totalTimeNanos += elapsedNanos;
++		maxTimeNanos = Math.max(maxTimeNanos, elapsedNanos);
+ 	}
+ 
+ 	// TIMINGS
+ 
+ 	@Override
+-	public void reset() {
++	public synchronized void reset() {
+ 		counter = 0L;
+ 		totalTimeNanos = 0L;
+ 		maxTimeNanos = 0L;
+ 	}
+ 
+ 	@Override
+-	public long getCounter() {
++	public synchronized long getCounter() {
+ 		return counter;
+ 	}
+ 
+ 	@Override
+-	public double getAverageTimeMillis() {
++	public synchronized double getAverageTimeMillis() {
+ 		double avgTimeNanos = (double) totalTimeNanos / (counter == 0L ? 1L : counter);
+ 		return TimeUtils.convert(avgTimeNanos, TimeUnit.NANOSECONDS, TimeUnit.MILLISECONDS);
+ 	}
+ 
+ 	@Override
+-	public double getMaxTimeMillis() {
++	public synchronized double getMaxTimeMillis() {
+ 		return TimeUtils.convert(maxTimeNanos, TimeUnit.NANOSECONDS, TimeUnit.MILLISECONDS);
+ 	}
+ }
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/world/ForcingEntitySpawner.java b/modules/main/src/main/java/com/nisovin/shopkeepers/world/ForcingEntitySpawner.java
+index 1f7c4021..545c3138 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/world/ForcingEntitySpawner.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/world/ForcingEntitySpawner.java
+@@ -12,7 +12,6 @@ import org.checkerframework.checker.nullness.qual.Nullable;
+ 
+ import com.nisovin.shopkeepers.SKShopkeepersPlugin;
+ import com.nisovin.shopkeepers.util.bukkit.LocationUtils;
+-import com.nisovin.shopkeepers.util.logging.Log;
+ 
+ /**
+  * Tries to bypass other plugins that might block the spawning of entities (e.g. region protection
+@@ -22,8 +21,10 @@ public class ForcingEntitySpawner implements Listener {
+ 
+ 	private final SKShopkeepersPlugin plugin;
+ 
+-	private @Nullable Location nextSpawnLocation = null;
+-	private @Nullable EntityType nextEntityType = null;
++	private record ForcedSpawn(Location location, EntityType type) {
++	}
++
++	private final ThreadLocal<ForcedSpawn> pending = new ThreadLocal<>();
+ 
+ 	public ForcingEntitySpawner(SKShopkeepersPlugin plugin) {
+ 		this.plugin = plugin;
+@@ -42,24 +43,12 @@ public class ForcingEntitySpawner implements Listener {
+ 
+ 	@EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
+ 	void onEntitySpawn(EntitySpawnEvent event) {
+-		if (nextSpawnLocation == null) return;
+-		if (this.matchesForcedCreatureSpawn(event)) {
++		@Nullable ForcedSpawn spawn = pending.get();
++		if (spawn != null && event.getEntityType() == spawn.type()
++				&& LocationUtils.getSafeDistanceSquared(event.getLocation(), spawn.location()) < 0.6D) {
++			pending.remove();
+ 			event.setCancelled(false);
+-		} else {
+-			// Unexpected.
+-			Log.debug(() -> "Forced entity spawning seems to be out of sync: "
+-					+ "Forced spawning was activated for an entity of type " + nextEntityType
+-					+ " at location " + nextSpawnLocation + ", but a different entity of type "
+-					+ event.getEntityType() + " was spawned at location " + event.getLocation()
+-					+ ".");
+ 		}
+-
+-		this.resetForcedEntitySpawn();
+-	}
+-
+-	private boolean matchesForcedCreatureSpawn(EntitySpawnEvent event) {
+-		return event.getEntityType() == nextEntityType
+-				&& LocationUtils.getSafeDistanceSquared(event.getLocation(), nextSpawnLocation) < 0.6D;
+ 	}
+ 
+ 	/**
+@@ -72,15 +61,13 @@ public class ForcingEntitySpawner implements Listener {
+ 	 *            the entity type
+ 	 */
+ 	public void forceEntitySpawn(Location location, EntityType entityType) {
+-		this.nextSpawnLocation = location;
+-		this.nextEntityType = entityType;
++		pending.set(new ForcedSpawn(location, entityType));
+ 	}
+ 
+ 	/**
+ 	 * Resets any pending forced entity spawn.
+ 	 */
+ 	public void resetForcedEntitySpawn() {
+-		nextSpawnLocation = null;
+-		nextEntityType = null;
++		pending.remove();
+ 	}
+ }
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/world/ForcingEntityTeleporter.java b/modules/main/src/main/java/com/nisovin/shopkeepers/world/ForcingEntityTeleporter.java
+index 2f08e409..8ade4117 100644
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/world/ForcingEntityTeleporter.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/world/ForcingEntityTeleporter.java
+@@ -1,6 +1,9 @@
+ package com.nisovin.shopkeepers.world;
+ 
+ import java.util.UUID;
++import java.util.concurrent.CompletableFuture;
++import java.util.concurrent.ConcurrentHashMap;
++import java.util.concurrent.ConcurrentMap;
+ 
+ import org.bukkit.Bukkit;
+ import org.bukkit.Location;
+@@ -10,9 +13,10 @@ import org.bukkit.event.EventPriority;
+ import org.bukkit.event.HandlerList;
+ import org.bukkit.event.Listener;
+ import org.bukkit.event.entity.EntityTeleportEvent;
+-import org.checkerframework.checker.nullness.qual.Nullable;
+ 
+ import com.nisovin.shopkeepers.SKShopkeepersPlugin;
++import com.nisovin.shopkeepers.util.bukkit.LocationUtils;
++import com.nisovin.shopkeepers.util.bukkit.SchedulerUtils;
+ import com.nisovin.shopkeepers.util.logging.Log;
+ 
+ /**
+@@ -29,8 +33,10 @@ public class ForcingEntityTeleporter implements Listener {
+ 
+ 	private final SKShopkeepersPlugin plugin;
+ 
+-	private @Nullable UUID nextTeleportEntityUuid = null;
+-	private @Nullable Location toLocation = null;
++	private record PendingTeleport(Location destination, CompletableFuture<Boolean> result) {
++	}
++
++	private final ConcurrentMap<UUID, PendingTeleport> pending = new ConcurrentHashMap<>();
+ 
+ 	public ForcingEntityTeleporter(SKShopkeepersPlugin plugin) {
+ 		this.plugin = plugin;
+@@ -43,66 +49,80 @@ public class ForcingEntityTeleporter implements Listener {
+ 	public void onDisable() {
+ 		HandlerList.unregisterAll(this);
+ 
+-		// Reset any pending forced spawn:
+ 		this.resetForcedEntityTeleport();
+ 	}
+ 
+ 	@EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
+ 	void onEntityTeleport(EntityTeleportEvent event) {
+-		if (nextTeleportEntityUuid == null) return;
+-		if (this.matchesForcedEntityTeleport(event)) {
+-			event.setCancelled(false);
+-			event.setTo(toLocation);
+-		} else {
+-			// Unexpected.
+-			Log.debug(() -> "Forced entity teleporting seems to be out of sync: A forced teleport "
+-					+ "was requested for entity with unique id " + nextTeleportEntityUuid
+-					+ ", but a different entity was teleported: "
+-					+ event.getEntity().getUniqueId());
+-		}
+-
+-		this.resetForcedEntityTeleport();
+-	}
++		var request = pending.get(event.getEntity().getUniqueId());
++		Location destination = event.getTo();
++		if (request == null || destination == null) return;
++		if (LocationUtils.getSafeDistanceSquared(destination, request.destination()) > 0.0001D) return;
+ 
+-	private boolean matchesForcedEntityTeleport(EntityTeleportEvent event) {
+-		return event.getEntity().getUniqueId().equals(nextTeleportEntityUuid);
++		event.setCancelled(false);
++		event.setTo(request.destination().clone());
+ 	}
+ 
+ 	/**
+-	 * Teleports the given entity to the given location, trying to bypass any plugins that cancel or
+-	 * modify any corresponding {@link EntityTeleportEvent}.
+-	 * 
+-	 * @param entity
+-	 *            the entity to teleport
+-	 * @param toLocation
+-	 *            the destination location
+-	 * @return the result of the teleport
++	 * Returns the immediate result on Paper, or whether the request was accepted on Folia.
+ 	 */
+ 	public boolean teleport(Entity entity, Location toLocation) {
+-		this.nextTeleportEntityUuid = entity.getUniqueId();
+-		this.toLocation = toLocation;
+-
+-		boolean result = entity.teleport(toLocation);
+-
+-		// This reset is required if the teleport did not actually trigger an event (e.g. on Spigot
+-		// instead of Paper servers):
+-		this.resetForcedEntityTeleport();
++		return this.teleportAsync(entity, toLocation).getNow(true);
++	}
+ 
+-		// MC-44654: For some entities (e.g. end crystals), the server does not automatically send
+-		// an update packet to the client when their position changes. We force the client-side
+-		// update here by toggling some other entity property.
+-		var customNameVisible = entity.isCustomNameVisible();
+-		entity.setCustomNameVisible(!customNameVisible);
+-		entity.setCustomNameVisible(customNameVisible);
++	public CompletableFuture<Boolean> teleportAsync(Entity entity, Location toLocation) {
++		var uuid = entity.getUniqueId();
++		var request = new PendingTeleport(toLocation.clone(), new CompletableFuture<>());
++		if (pending.putIfAbsent(uuid, request) != null) {
++			return CompletableFuture.completedFuture(false);
++		}
+ 
++		var result = request.result();
++		result.whenComplete((success, error) -> pending.remove(uuid, request));
++		SchedulerUtils.runOnEntity(plugin, entity, () -> {
++			try {
++				if (SchedulerUtils.isFolia()) {
++					// Avoid removing a freshly spawned entity from its region to teleport in place.
++					if (entity.getLocation().equals(request.destination())) {
++						result.complete(true);
++						return;
++					}
++
++					entity.teleportAsync(request.destination()).whenComplete((success, error) -> {
++						if (error != null) {
++							Log.warning("Could not teleport a shopkeeper entity.", error);
++							result.complete(false);
++						} else if (Boolean.TRUE.equals(success)) {
++							SchedulerUtils.runOnEntity(plugin, entity, () -> {
++								this.refreshAppearance(entity);
++								result.complete(true);
++							}, () -> result.complete(false));
++						} else {
++							result.complete(false);
++						}
++					});
++				} else {
++					boolean success = entity.teleport(request.destination());
++					if (success) this.refreshAppearance(entity);
++					result.complete(success);
++				}
++			} catch (RuntimeException e) {
++				Log.warning("Could not teleport a shopkeeper entity.", e);
++				result.complete(false);
++			}
++		}, () -> result.complete(false));
+ 		return result;
+ 	}
+ 
+-	/**
+-	 * Resets any pending forced entity teleport.
+-	 */
++	private void refreshAppearance(Entity entity) {
++		// MC-44654: Force a client-side update for entities such as end crystals.
++		boolean visible = entity.isCustomNameVisible();
++		entity.setCustomNameVisible(!visible);
++		entity.setCustomNameVisible(visible);
++	}
++
+ 	public void resetForcedEntityTeleport() {
+-		nextTeleportEntityUuid = null;
+-		toLocation = null;
++		pending.values().forEach(request -> request.result().complete(false));
++		pending.clear();
+ 	}
+ }
+diff --git a/modules/main/src/main/resources/lang/language-en-default.yml b/modules/main/src/main/resources/lang/language-en-default.yml
+index c2da3100..8e71884c 100644
+--- a/modules/main/src/main/resources/lang/language-en-default.yml
++++ b/modules/main/src/main/resources/lang/language-en-default.yml
+@@ -532,6 +532,7 @@ cannot-trade-with-own-shop: "&7You cannot trade with your own shop."
+ cannot-trade-while-member-online: "&7You cannot trade while a member of this shop ('&e{member}&7') is online."
+ cannot-trade-unexpected-trade: "&7Trade aborted: The traded items do not match what this shopkeeper expected."
+ cannot-trade-items-not-strictly-matching: "&7Trade aborted: The offered items do not exactly match the required items."
++cannot-trade-container-region-unavailable: "&7Trade aborted: A shop container is not available in your current region."
+ cannot-trade-insufficient-storage-space: "&7Trade aborted: This shop does not have enough storage space."
+ cannot-trade-insufficient-currency: "&7Trade aborted: This shop does not have enough currency."
+ cannot-trade-insufficient-stock: "&7Trade aborted: This shop does not have enough of the traded item."
+diff --git a/modules/main/src/test/java/com/nisovin/shopkeepers/folia/FoliaEntityDispatchIntegrationTest.java b/modules/main/src/test/java/com/nisovin/shopkeepers/folia/FoliaEntityDispatchIntegrationTest.java
+index 60ca14d4..d80702be 100644
+--- a/modules/main/src/test/java/com/nisovin/shopkeepers/folia/FoliaEntityDispatchIntegrationTest.java
++++ b/modules/main/src/test/java/com/nisovin/shopkeepers/folia/FoliaEntityDispatchIntegrationTest.java
+@@ -1,12 +1,14 @@
+ package com.nisovin.shopkeepers.folia;
+ 
+ import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertNull;
+ import static org.junit.jupiter.api.Assertions.assertTrue;
+ import static org.mockito.Mockito.atLeastOnce;
+ import static org.mockito.Mockito.mock;
+ import static org.mockito.Mockito.mockStatic;
+ import static org.mockito.Mockito.times;
+ import static org.mockito.Mockito.verify;
++import static org.mockito.Mockito.verifyNoInteractions;
+ import static org.mockito.Mockito.when;
+ import static org.mockito.Mockito.withSettings;
+ 
+@@ -28,10 +30,18 @@ import org.junit.jupiter.api.Test;
+ import org.mockito.MockedStatic;
+ 
+ import com.nisovin.shopkeepers.SKShopkeepersPlugin;
++import com.nisovin.shopkeepers.api.ShopkeepersPlugin;
++import com.nisovin.shopkeepers.api.shopkeeper.container.ShopContainerType;
++import com.nisovin.shopkeepers.api.util.ChunkCoords;
++import com.nisovin.shopkeepers.container.SKShopContainer;
+ import com.nisovin.shopkeepers.shopkeeper.AbstractShopkeeper;
+ import com.nisovin.shopkeepers.shopkeeper.ticking.ShopkeeperTicker;
++import com.nisovin.shopkeepers.shopobjects.AbstractShopObject;
+ import com.nisovin.shopkeepers.shopobjects.entity.base.BaseEntityShopObject;
+ import com.nisovin.shopkeepers.shopobjects.entity.base.EntityAI;
++import com.nisovin.shopkeepers.util.bukkit.BlockLocation;
++import com.nisovin.shopkeepers.util.bukkit.SchedulerUtils;
++import com.nisovin.shopkeepers.util.inventory.InventoryUtils;
+ 
+ import io.papermc.paper.threadedregions.scheduler.AsyncScheduler;
+ import io.papermc.paper.threadedregions.scheduler.EntityScheduler;
+@@ -132,6 +142,7 @@ class FoliaEntityDispatchIntegrationTest {
+ 	}
+ 
+ 	private static final class FakeRegionScheduler implements RegionScheduler {
++		final List<Location> locations = new ArrayList<>();
+ 		@Override
+ 		public void execute(Plugin plugin, World world, int chunkX, int chunkZ, Runnable runnable) {
+ 			runnable.run();
+@@ -150,6 +161,7 @@ class FoliaEntityDispatchIntegrationTest {
+ 
+ 		@Override
+ 		public ScheduledTask run(Plugin plugin, Location location, Consumer<ScheduledTask> task) {
++			locations.add(location);
+ 			task.accept(new FakeScheduledTask());
+ 			return new FakeScheduledTask();
+ 		}
+@@ -394,4 +406,66 @@ class FoliaEntityDispatchIntegrationTest {
+ 			assertFalse(schedA == schedB, "distinct entities must use distinct schedulers");
+ 		}
+ 	}
++	@Test
++	void blockShopTicksAtItsLocation() throws Exception {
++		var global = new FakeGlobalRegionScheduler();
++		var region = new FakeRegionScheduler();
++		var world = mock(World.class);
++		when(world.isChunkLoaded(4, 5)).thenReturn(true);
++
++		var shopkeeper = mock(AbstractShopkeeper.class);
++		var location = new Location(world, 65, 64, 81);
++		when(shopkeeper.getLocation()).thenReturn(location);
++		when(shopkeeper.getChunkCoords()).thenReturn(new ChunkCoords("world", 4, 5));
++		when(shopkeeper.getShopObject()).thenReturn(mock(AbstractShopObject.class));
++		when(shopkeeper.isTicking()).thenReturn(true);
++		when(shopkeeper.isValid()).thenReturn(true);
++
++		var plugin = mock(SKShopkeepersPlugin.class,
++				withSettings().defaultAnswer(org.mockito.Answers.RETURNS_DEEP_STUBS));
++		when(plugin.isEnabled()).thenReturn(true);
++
++		try (var bukkit = stubSchedulers(global, region, new FakeAsyncScheduler())) {
++			bukkit.when(() -> Bukkit.getWorld("world")).thenReturn(world);
++			var ticker = new ShopkeeperTicker(plugin);
++			ticker.onEnable();
++			addToTickingGroup(ticker, shopkeeper);
++			global.fixedRate.forEach(task -> task.accept(new FakeScheduledTask()));
++
++			verify(shopkeeper).tick();
++			assertTrue(region.locations.contains(location));
++		}
++	}
++
++	@Test
++	void remoteContainerIsNotReadOrUsedForTrading() {
++		var world = mock(World.class);
++		var container = new SKShopContainer(new BlockLocation("world", 80, 64, 64),
++				mock(ShopContainerType.class));
++		try (var scheduler = mockStatic(SchedulerUtils.class); var bukkit = mockStatic(Bukkit.class)) {
++			scheduler.when(SchedulerUtils::isFolia).thenReturn(true);
++			bukkit.when(() -> Bukkit.getWorld("world")).thenReturn(world);
++			bukkit.when(() -> Bukkit.isOwnedByCurrentRegion(world, 5, 4)).thenReturn(false);
++
++			assertFalse(SKShopContainer.canAccessInventory(container));
++			assertNull(container.getInventory());
++			verifyNoInteractions(world);
++		}
++	}
++
++	@Test
++	void playerInventoryUpdateUsesThePlayerScheduler() {
++		var scheduler = new FakeEntityScheduler();
++		var player = mock(Player.class);
++		when(player.getScheduler()).thenReturn(scheduler);
++		var plugin = mock(ShopkeepersPlugin.class);
++		when(plugin.isEnabled()).thenReturn(true);
++		try (var shopkeepers = mockStatic(ShopkeepersPlugin.class)) {
++			shopkeepers.when(ShopkeepersPlugin::getInstance).thenReturn(plugin);
++			InventoryUtils.updateInventoryLater(player);
++			verify(player).updateInventory();
++			assertTrue(scheduler.used);
++		}
++	}
++
+ }

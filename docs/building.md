@@ -39,3 +39,25 @@ make test     # fast: compile + run tests on the patched tree
 - `0002-use-java-21-for-legacy-paperweight.patch` - Run the 1.21.x dev bundles'
   setup with Java 21, so their older Codebook/ASM does not read JDK 25 classes.
   The Minecraft 26.x adapters keep their Java 25 toolchain.
+- `0003-fix-folia-shop-lifecycle.patch` - Run shop activation and spawning on the
+  owning region, use async teleports on Folia, restore ticking for block shops,
+  and route delayed player interactions through their entity schedulers. Save
+  snapshots are collected on the shop's region before the global writer uses them.
+
+## Folia regression
+
+`make test` runs the simulated scheduler and player tests. To run the separate
+server test, use a previously started Folia server directory with `libraries/`
+and an accepted `eula.txt`:
+
+```bash
+./scripts/test-folia.sh /path/to/folia/folia.jar dist/Shopkeepers-folia.jar
+```
+
+The script starts a disposable server on loopback. It checks village shop
+creation, movement, queued respawn, sign shop recovery, and persistence across a
+restart in two distinct regions. It does not require connected players.
+
+On Folia, a player shop trade is rejected before inventory changes if a stock or
+earnings container cannot be accessed in the player's current region. Keep the
+shop and its containers together for trading.
