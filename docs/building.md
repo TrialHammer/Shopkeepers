@@ -33,16 +33,12 @@ make test     # fast: compile + run tests on the patched tree
 
 ## Patches
 
-- `0001-folia-support.patch` - Folia support: region/entity schedulers, per-shop-entity
-  ticking in `ShopkeeperTicker`/`EntityAI`, `SchedulerUtils`, `folia-supported: true`,
-  and a simulated-player integration test.
+- `0001-folia-support.patch` - Folia plugin declaration, shop lifecycle and
+  entity/location ticking, async teleports, player callbacks, and region-owned
+  save snapshots. Includes simulated-player and scheduler tests.
 - `0002-use-java-21-for-legacy-paperweight.patch` - Run the 1.21.x dev bundles'
   setup with Java 21, so their older Codebook/ASM does not read JDK 25 classes.
   The Minecraft 26.x adapters keep their Java 25 toolchain.
-- `0003-fix-folia-shop-lifecycle.patch` - Run shop activation and spawning on the
-  owning region, use async teleports on Folia, restore ticking for block shops,
-  and route delayed player interactions through their entity schedulers. Save
-  snapshots are collected on the shop's region before the global writer uses them.
 
 ## Folia regression
 

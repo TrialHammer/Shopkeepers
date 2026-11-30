@@ -1,10 +1,9 @@
 # Shopkeepers (Folia build)
 
 This packaging repository pins the upstream [Shopkeepers](https://github.com/Shopkeepers/Shopkeepers)
-as a Git submodule at `Shopkeepers/` and carries local changes as a patch series
-under [`patches/`](patches/). The patches add Folia support (region/entity schedulers,
-per-shop-entity ticking, and a simulated-player integration test) while the upstream
-source is kept pristine.
+as a Git submodule at `Shopkeepers/` and keeps local changes in [`patches/`](patches/).
+The Folia support patch includes region/entity scheduling and simulated-player tests.
+The legacy Paperweight toolchain fix is kept in a separate build patch.
 
 ## Build
 
