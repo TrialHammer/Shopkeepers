@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# Builds a Folia-enabled Shopkeepers jar from the pristine upstream tree plus the
-# patches in ./patches (same model as ProjectKorra's scripts/build.sh: the working
-# tree is never mutated; patches are applied to a throwaway export of HEAD).
+# Builds a Folia-enabled Shopkeepers jar from the pinned upstream submodule
+# plus the patches in ./patches, without modifying the submodule checkout.
 #
 # Usage:
 #   scripts/build.sh [output-jar]
@@ -9,11 +8,12 @@
 #   BUILD_TASK   gradle task to run (default: :shopkeepers-dist:assemble)
 #   SKIP_TESTS   kept for parity; assemble already does not run tests
 #
-# Prerequisite (same as the upstream build.sh): Spigot API artifacts must be
-# installed once via ./scripts/installSpigotDependencies.sh on a fresh checkout.
+# Install Spigot API artifacts once via Shopkeepers/scripts/installSpigotDependencies.sh
+# on a fresh checkout.
 set -euo pipefail
 
 root_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+source "${root_dir}/scripts/prepare-source.sh"
 build_task=${BUILD_TASK:-:shopkeepers-dist:assemble}
 output=${1:-"${root_dir}/dist/Shopkeepers-folia.jar"}
 
@@ -22,24 +22,7 @@ source_dir="${build_dir}/source"
 cleanup() { rm -rf "${build_dir}"; }
 trap cleanup EXIT
 
-mkdir -p "${source_dir}"
-# Export exactly the tracked upstream tree so local working-tree state cannot leak in.
-git -C "${root_dir}" archive HEAD:Shopkeepers | tar -x -C "${source_dir}"
-
-# Gradle derives its build version from `git rev-parse --short HEAD`; give the
-# throwaway export its own repository so the build works outside the main checkout.
-git -C "${source_dir}" init -q
-git -C "${source_dir}" -c user.email=build@local -c user.name=build add -A
-git -C "${source_dir}" -c user.email=build@local -c user.name=build commit -qm "pristine upstream"
-
-# Apply the Folia support patches.
-shopt -s nullglob
-for patch_file in "${root_dir}"/patches/*.patch; do
-  git -C "${source_dir}" apply --check "${patch_file}"
-  git -C "${source_dir}" apply "${patch_file}"
-done
-git -C "${source_dir}" -c user.email=build@local -c user.name=build add -A
-git -C "${source_dir}" -c user.email=build@local -c user.name=build commit -qm "apply Folia patches"
+prepare_patched_source "${root_dir}" "${source_dir}"
 
 chmod +x "${source_dir}/gradlew" 2>/dev/null || true
 ( cd "${source_dir}" && ./gradlew clean "${build_task}" ${GRADLE_ARGS:-} )

@@ -2,11 +2,11 @@ OUTPUT ?= dist/Shopkeepers-folia.jar
 
 .PHONY: check build test
 
-# Verify every patch in patches/ applies cleanly to the vendored upstream tree.
+# Verify every patch in patches/ applies cleanly to the pinned upstream commit.
 check:
 	./scripts/check-patches.sh
 
-# Build the Folia-enabled plugin jar (pristine export + apply patches + Gradle).
+# Build the Folia-enabled plugin jar (temporary checkout + patches + Gradle).
 build:
 	./scripts/build.sh "$(OUTPUT)"
 

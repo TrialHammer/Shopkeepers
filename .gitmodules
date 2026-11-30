@@ -1,0 +1,3 @@
+[submodule "Shopkeepers"]
+	path = Shopkeepers
+	url = https://github.com/Shopkeepers/Shopkeepers.git

@@ -1,8 +1,3 @@
-# Vendored upstream build output
-Shopkeepers/build/
-Shopkeepers/**/build/
-Shopkeepers/.gradle/
-
 # Generated distribution artifacts (kept locally under dist/)
 dist/*.jar
 
