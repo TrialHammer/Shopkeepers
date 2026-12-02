@@ -4,6 +4,30 @@ import re
 import subprocess
 import time
 
+
+def verify_config_upgrade(proc, log):
+    config = Path("plugins/Shopkeepers/config.yml")
+    original = config.read_bytes()
+    assert b"config-version: 12" in original
+    legacy = Path("legacy-config.yml").read_bytes()
+    assert any(file.read_bytes() == legacy for file in config.parent.glob("config.yml.upgrade-*.bak"))
+    malformed = b"invalid: ["
+    try:
+        config.write_bytes(malformed)
+        proc.stdin.write("shopkeepers reload\n")
+        proc.stdin.flush()
+        deadline = time.monotonic() + 10
+        while proc.poll() is None and time.monotonic() < deadline:
+            if "Configuration reload rejected" in log.read_text(errors="replace"):
+                break
+            time.sleep(0.2)
+        else:
+            raise RuntimeError(f"Malformed config reload was not rejected, see {log.resolve()}")
+        assert config.read_bytes() == malformed
+    finally:
+        config.write_bytes(original)
+
+
 for restart in ("false", "true"):
     path = Path("restart.log" if restart == "true" else "create.log")
     with path.open("w") as log:
@@ -20,6 +44,8 @@ for restart in ("false", "true"):
                     break
                 time.sleep(0.3)
             if proc.poll() is None:
+                if restart == "false" and "REGRESSION ALL PASS" in content:
+                    verify_config_upgrade(proc, path)
                 proc.stdin.write("stop\n")
                 proc.stdin.flush()
                 proc.wait(timeout=25)

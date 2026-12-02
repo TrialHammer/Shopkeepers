@@ -20,7 +20,21 @@ fi
 
 test_dir=$(mktemp -d "${TMPDIR:-/tmp}/shopkeepers-folia-test.XXXXXXXX")
 echo "Folia test logs: $test_dir"
+cleanup_server_copy() {
+  python3 - "$test_dir" <<'PY'
+from pathlib import Path
+import shutil
+import sys
+
+folder = Path(sys.argv[1])
+for name in ("libraries", "cache", "versions", "world", "world_nether", "world_the_end"):
+    shutil.rmtree(folder / name, ignore_errors=True)
+(folder / "folia.jar").unlink(missing_ok=True)
+PY
+}
+trap cleanup_server_copy EXIT
 mkdir -p "$test_dir/plugins/bStats" "$test_dir/classes"
+mkdir -p "$test_dir/plugins/Shopkeepers"
 cp "$folia_jar" "$test_dir/folia.jar"
 cp "$shopkeepers_jar" "$test_dir/plugins/Shopkeepers.jar"
 cp "$prepared_dir/eula.txt" "$test_dir/eula.txt"
@@ -43,6 +57,10 @@ javac -classpath "$classpath" -d "$test_dir/classes" "$root_dir/tests/folia/Shop
 cp "$root_dir/tests/folia/plugin.yml" "$test_dir/classes/"
 jar --create --file "$test_dir/plugins/ShopkeepersRegression.jar" -C "$test_dir/classes" .
 printf 'enabled: false\n' > "$test_dir/plugins/bStats/config.yml"
+unzip -p "$shopkeepers_jar" config.yml |
+  sed 's/^config-version: 12$/config-version: 11/; s/^enable-metrics: true$/enable-metrics: false/' \
+  > "$test_dir/plugins/Shopkeepers/config.yml"
+cp "$test_dir/plugins/Shopkeepers/config.yml" "$test_dir/legacy-config.yml"
 cat > "$test_dir/server.properties" <<'PROPERTIES'
 server-ip=127.0.0.1
 server-port=0

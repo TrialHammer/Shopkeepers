@@ -1,0 +1,253 @@
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/config/Settings.java b/modules/main/src/main/java/com/nisovin/shopkeepers/config/Settings.java
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/config/Settings.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/config/Settings.java
+@@ -1,5 +1,6 @@
+ package com.nisovin.shopkeepers.config;
+ 
++import java.io.IOException;
+ import java.time.Duration;
+ import java.time.ZoneId;
+ import java.time.format.DateTimeFormatter;
+@@ -840,43 +841,45 @@
+ 		return ConfigData.of(pluginConfig);
+ 	}
+ 
++	private static @Nullable ConfigurationSnapshot installedConfig;
++
++	/** Reject unreadable settings before shutting down live shops for a reload. */
++	public static @Nullable ConfigLoadException validateConfigOnDisk(Plugin plugin) {
++		try {
++			ConfigurationSnapshot.read(plugin).validate();
++			return null;
++		} catch (ConfigLoadException | IOException e) {
++			return new ConfigLoadException(e.getMessage(), e);
++		}
++	}
++
+ 	// Returns null on success, otherwise a severe issue prevented loading the config.
+-	public static @Nullable ConfigLoadException loadConfig() {
++	public static synchronized @Nullable ConfigLoadException loadConfig() {
+ 		Log.info("Loading config.");
+ 		Plugin plugin = SKShopkeepersPlugin.getInstance();
+-
+-		// Save default config in case the config file does not exist:
+ 		plugin.saveDefaultConfig();
+ 
+-		// Load config:
+-		plugin.reloadConfig();
+-
+-		ConfigData configData = getPluginConfigData();
+-
+-		// The default config is not empty. If the loaded config data is empty, the config file is
+-		// either empty (unusual) or the config failed to load. We abort the config loading with an
+-		// error here instead of inserting the default settings, because doing so might overwrite
+-		// the user's current config file contents.
+-		if (configData.isEmpty()) {
+-			return new ConfigLoadException("The config file is empty or could not be loaded."
+-					+ " Please check the log and config file for errors, or delete the file to have"
+-					+ " it reset to the default config during the next restart.");
+-		}
+-
+-		// Load settings from config:
+-		boolean configChanged;
+ 		try {
+-			configChanged = loadConfig(configData);
++			var snapshot = ConfigurationSnapshot.read(plugin);
++			snapshot.validate();
++			// Apply the exact bytes that were validated, not a second read of the disk.
++			var pluginConfig = plugin.getConfig();
++			pluginConfig.loadFromString(snapshot.text());
++
++			ConfigData configData = getPluginConfigData();
++			boolean changed = loadConfig(configData);
++			if (changed) {
++				Settings.INSTANCE.save(configData);
++				snapshot = snapshot.replace(pluginConfig.saveToString(), true);
++			}
++
++			installedConfig = snapshot;
++			return null;
+ 		} catch (ConfigLoadException e) {
+-			// Config loading failed with a severe issue:
+ 			return e;
+-		}
+-
+-		if (configChanged) {
+-			// If the config was modified (migrations, adding missing settings, ..), save it:
+-			saveConfig();
+-		}
+-		return null; // Config loaded successfully
++		} catch (IOException | org.bukkit.configuration.InvalidConfigurationException e) {
++			return new ConfigLoadException("Could not safely load or update config.yml", e);
++		}
+ 	}
+ 
+ 	// Returns true if the config data has changed and needs to be saved.
+@@ -917,16 +920,22 @@
+ 		return configChanged;
+ 	}
+ 
+-	/**
+-	 * Applies the values of this config to the config of the {@link ShopkeepersPlugin} and
+-	 * {@link Plugin#saveConfig() saves it}.
+-	 */
+-	public static void saveConfig() {
++	/** Applies the settings to the plugin configuration and saves the result. */
++	public static synchronized void saveConfig() {
+ 		Log.info("Saving config.");
+ 		Plugin plugin = SKShopkeepersPlugin.getInstance();
+-		ConfigData configData = getPluginConfigData();
+-		Settings.getInstance().save(configData);
+-		plugin.saveConfig();
++		var snapshot = installedConfig;
++		if (snapshot == null) {
++			Log.severe("Cannot save settings before the config is loaded.");
++			return;
++		}
++
++		try {
++			Settings.INSTANCE.save(getPluginConfigData());
++			installedConfig = snapshot.replace(plugin.getConfig().saveToString(), false);
++		} catch (IOException e) {
++			Log.severe("Could not safely save config.yml", e);
++		}
+ 	}
+ 
+ 	/////
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/SKShopkeepersPlugin.java b/modules/main/src/main/java/com/nisovin/shopkeepers/SKShopkeepersPlugin.java
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/SKShopkeepersPlugin.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/SKShopkeepersPlugin.java
+@@ -596,6 +596,11 @@
+ 	 * Reloads the plugin.
+ 	 */
+ 	public void reload() {
++		var error = Settings.validateConfigOnDisk(this);
++		if (error != null) {
++			throw new IllegalStateException("Configuration reload rejected: " + error.getMessage(), error);
++		}
++
+ 		this.onDisable();
+ 		this.onEnable();
+ 	}
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/commands/shopkeepers/CommandReload.java b/modules/main/src/main/java/com/nisovin/shopkeepers/commands/shopkeepers/CommandReload.java
+--- a/modules/main/src/main/java/com/nisovin/shopkeepers/commands/shopkeepers/CommandReload.java
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/commands/shopkeepers/CommandReload.java
+@@ -31,7 +31,13 @@
+ 		CommandSender sender = input.getSender();
+ 
+ 		// Reload plugin:
+-		plugin.reload();
++		try {
++			plugin.reload();
++		} catch (IllegalStateException e) {
++			sender.sendMessage(ChatColor.RED + e.getMessage());
++			return;
++		}
++
+ 		sender.sendMessage(ChatColor.GREEN + "Shopkeepers plugin reloaded!");
+ 	}
+ }
+diff --git a/modules/main/src/main/java/com/nisovin/shopkeepers/config/ConfigurationSnapshot.java b/modules/main/src/main/java/com/nisovin/shopkeepers/config/ConfigurationSnapshot.java
+new file mode 100644
+--- /dev/null
++++ b/modules/main/src/main/java/com/nisovin/shopkeepers/config/ConfigurationSnapshot.java
+@@ -0,0 +1,99 @@
++package com.nisovin.shopkeepers.config;
++
++import java.io.IOException;
++import java.nio.ByteBuffer;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.LinkOption;
++import java.nio.file.Path;
++import java.nio.file.StandardCopyOption;
++import java.nio.file.attribute.PosixFileAttributeView;
++import java.util.Arrays;
++
++import org.bukkit.configuration.InvalidConfigurationException;
++import org.bukkit.configuration.file.YamlConfiguration;
++import org.bukkit.plugin.Plugin;
++
++import com.nisovin.shopkeepers.config.lib.ConfigLoadException;
++import com.nisovin.shopkeepers.config.migration.ConfigMigrations;
++import com.nisovin.shopkeepers.util.bukkit.ServerUtils;
++import com.nisovin.shopkeepers.util.java.ConversionUtils;
++import com.nisovin.shopkeepers.util.java.FileUtils;
++import com.nisovin.shopkeepers.util.logging.Log;
++
++/** Validated on-disk configuration used to detect edits during replacement. */
++record ConfigurationSnapshot(Path path, byte[] bytes) {
++
++	static ConfigurationSnapshot read(Plugin plugin) throws IOException {
++		Path configured = plugin.getDataFolder().toPath().toAbsolutePath().resolve("config.yml");
++		Path resolved = Files.isSymbolicLink(configured) ? configured.toRealPath() : configured;
++		return new ConfigurationSnapshot(resolved, readFile(resolved));
++	}
++
++	private static byte[] readFile(Path path) throws IOException {
++		if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
++			throw new IOException("config.yml is not a regular file");
++		}
++
++		return Files.readAllBytes(path);
++	}
++
++	String text() throws IOException {
++		return StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString();
++	}
++
++	void validate() throws IOException, ConfigLoadException {
++		var yaml = new YamlConfiguration();
++		try {
++			yaml.loadFromString(text());
++		} catch (InvalidConfigurationException e) {
++			throw new ConfigLoadException("config.yml is not valid YAML");
++		}
++
++		if (yaml.getKeys(false).isEmpty()) {
++			throw new ConfigLoadException("config.yml is empty");
++		}
++
++		checkVersion(yaml, "config-version", ConfigMigrations.getLatestVersion());
++		checkVersion(yaml, "data-version", ServerUtils.getDataVersion());
++	}
++
++	private static void checkVersion(YamlConfiguration yaml, String key, int maximum)
++			throws ConfigLoadException {
++		if (!yaml.contains(key)) return;
++		Integer number = ConversionUtils.toInteger(yaml.get(key));
++		if (number == null || number < 0 || number > maximum) {
++			throw new ConfigLoadException("Invalid or unsupported " + key);
++		}
++	}
++
++	ConfigurationSnapshot replace(String updated, boolean backup) throws IOException {
++		byte[] newBytes = updated.getBytes(StandardCharsets.UTF_8);
++		if (Arrays.equals(bytes, newBytes)) return this;
++		Path folder = path.getParent();
++		Path tmp = Files.createTempFile(folder, ".config-", ".tmp");
++		try {
++			Files.write(tmp, newBytes);
++			FileUtils.fsync(tmp);
++			if (!Arrays.equals(bytes, readFile(path))) {
++				throw new IOException("config.yml changed during the upgrade");
++			}
++
++			if (Files.getFileAttributeView(path, PosixFileAttributeView.class) != null) {
++				Files.setPosixFilePermissions(tmp, Files.getPosixFilePermissions(path));
++			}
++
++			if (backup) {
++				Path original = Files.createTempFile(folder, "config.yml.upgrade-", ".bak");
++				Files.write(original, bytes);
++				FileUtils.fsync(original);
++				Log.info("Backed up upgraded config.yml to " + original.getFileName());
++			}
++
++			Files.move(tmp, path, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
++			return new ConfigurationSnapshot(path, newBytes);
++		} finally {
++			Files.deleteIfExists(tmp);
++		}
++	}
++}
