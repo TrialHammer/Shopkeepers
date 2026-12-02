@@ -1,59 +1,42 @@
-# Building Shopkeepers (Folia)
+# Build Shopkeepers
 
-The unmodified upstream source is a Git submodule at `Shopkeepers/`. All local
-changes live in `patches/` and are applied to a temporary checkout of the revision
-pinned by the parent repository.
+## Build for 26.3
 
-## Prerequisites
-
-- JDK 25 to run Gradle and build the Minecraft 26.x adapters.
-- JDK 21 for Paperweight setup of the Minecraft 1.21.x dev bundles. Gradle
-  can use a detected installation, or set `JAVA21_HOME` to its installation
-  directory. Keep `JAVA_HOME` pointing at JDK 25.
-- A clone made with `git clone --recurse-submodules`, or run
-  `git submodule update --init --recursive` from the repository root.
-- Spigot and CraftBukkit build artifacts installed once on a fresh checkout:
-  `Shopkeepers/scripts/installSpigotDependencies.sh`.
-
-## Commands
+Run with JDK 25. This build only includes the adapter for Paper and Folia 26.3. It does not need local Spigot or CraftBukkit artifacts.
 
 ```bash
-make check    # verify patches apply cleanly to the pinned Shopkeepers commit
-make build    # -> dist/Shopkeepers-folia.jar (:shopkeepers-dist:assemble)
-make test     # fast: compile + run tests on the patched tree
+git submodule update --init --recursive
+PAPER_ONLY=1 PAPER_ADAPTER=26_3_R1 ./scripts/build.sh dist/Shopkeepers-paper-26.3.jar
 ```
 
-`make build` runs `scripts/build.sh`, which:
+Use `dist/Shopkeepers-paper-26.3.jar` only on that server line.
 
-1. Checks out the pinned upstream commit in a temporary local clone, so Gradle
-   can read the upstream revision and local modifications cannot affect the build.
-2. Applies every `patches/*.patch`.
-3. Runs `./gradlew clean :shopkeepers-dist:assemble`.
-4. Copies the resulting plugin jar to `dist/`.
+## Build other distributions
 
-## Patches
+| Goal | Command | Additional requirements |
+| --- | --- | --- |
+| All Paper adapters | `PAPER_ONLY=1 ./scripts/build.sh dist/Shopkeepers-paper-folia.jar` | JDK 21 for 1.21.x Paperweight setups |
+| Full distribution | `make build` | JDK 21 and local Spigot/CraftBukkit artifacts |
 
-- `0001-folia-support.patch` - Folia plugin declaration, shop lifecycle and
-  entity/location ticking, async teleports, player callbacks, and region-owned
-  save snapshots. Includes simulated-player and scheduler tests.
-- `0002-use-java-21-for-legacy-paperweight.patch` - Run the 1.21.x dev bundles'
-  setup with Java 21, so their older Codebook/ASM does not read JDK 25 classes.
-  The Minecraft 26.x adapters keep their Java 25 toolchain.
+For the full build, run `Shopkeepers/scripts/installSpigotDependencies.sh` on a fresh checkout first. Keep `JAVA_HOME` on JDK 25. If Gradle cannot detect JDK 21, set `JAVA21_HOME` to its installation directory. The full build writes `dist/Shopkeepers-folia.jar`.
 
-## Folia regression
+## What the build patches
 
-`make test` runs the simulated scheduler and player tests. To run the separate
-server test, use a previously started Folia server directory with `libraries/`
-and an accepted `eula.txt`:
+The build checks out the submodule commit pinned in the outer Git index into a temporary directory. It skips working-copy changes in the submodule, applies the local patches, and runs the Gradle wrapper. `make check` applies the same patch series without packaging. [Patches](../patches/)
+
+| Patch | Purpose |
+| --- | --- |
+| `0001` | Folia scheduling for shop lifecycle, entity and block work, teleports, and region-owned snapshots. |
+| `0002` | Java 21 launcher only for legacy Paperweight tasks, since their Codebook and ASM cannot read JDK 25 classes. |
+| `0003` | Validate YAML and version markers before reload. Back up the previous configuration on upgrade. |
+| `0004` | Paper-only and single-adapter distribution switches. |
+
+## Test a Folia build
+
+Run `make test` for the simulated scheduler and player tests. For a real-server regression, use a prepared Folia 26.3 directory with `libraries/` and an accepted `eula.txt`.
 
 ```bash
-./scripts/test-folia.sh /path/to/folia/folia.jar dist/Shopkeepers-folia.jar
+./scripts/test-folia.sh /path/to/folia/folia.jar dist/Shopkeepers-paper-26.3.jar
 ```
 
-The script starts a disposable server on loopback. It checks village shop
-creation, movement, queued respawn, sign shop recovery, and persistence across a
-restart in two distinct regions. It does not require connected players.
-
-On Folia, a player shop trade is rejected before inventory changes if a stock or
-earnings container cannot be accessed in the player's current region. Keep the
-shop and its containers together for trading.
+The isolated loopback server verifies villagers and sign shops in two regions, movement, queued respawn, saving and restart, plus configuration upgrade and malformed reload. No players need to connect. [Install and trade](../README.md)

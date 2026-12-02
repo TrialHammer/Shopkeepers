@@ -1,30 +1,21 @@
-# Shopkeepers (Folia build)
+# Shopkeepers for Paper and Folia
 
-This packaging repository pins the upstream [Shopkeepers](https://github.com/Shopkeepers/Shopkeepers)
-as a Git submodule at `Shopkeepers/` and keeps local changes in [`patches/`](patches/).
-The Folia support patch includes region/entity scheduling and simulated-player tests.
-The legacy Paperweight toolchain fix is kept in a separate build patch.
+Create villager or sign shops where players trade items. This is a patched build of upstream Shopkeepers, with region-safe scheduling on Folia and a build option for a single Paper release line.
 
-## Build
+## Install on 26.3
 
-Use JDK 25 for Gradle. Full builds also need JDK 21 for legacy Paper dev
-bundles. Set `JAVA21_HOME` if Gradle does not already detect a JDK 21.
-See [build prerequisites](docs/building.md#prerequisites).
+Use the [26.3 JAR build](docs/building.md#build-for-263) for Paper or Folia 26.3. Place the output in `plugins/` and restart. If replacing an existing installation, stop first and keep a copy of `plugins/Shopkeepers/`. The patched build backs up the original configuration as `config.yml.upgrade-*.bak` and rejects invalid or too-new YAML before shutting down shops on reload.
 
-```bash
-git submodule update --init --recursive
-./scripts/build.sh                       # -> dist/Shopkeepers-folia.jar (dist shadowJar)
-BUILD_TASK=:shopkeepers-main:test ./scripts/build.sh   # fast compile + Folia tests
-```
+## Set up a player shop
 
-The build checks out the pinned submodule commit in a temporary directory, applies
-every patch in `patches/`, then runs Gradle there. It ignores any local changes in the
-submodule. Before building on a fresh checkout, install the Spigot and CraftBukkit artifacts
-with `Shopkeepers/scripts/installSpigotDependencies.sh`.
+Start with a selling shop linked to a chest. Add stock, set the prices in its editor, then try buying an item as an ordinary player. On Folia, place the shop and its containers close together. If stock or earnings cannot be accessed from the player's region, the trade is rejected without changing inventories. [Player shop setup](https://github.com/Shopkeepers/Shopkeepers-Wiki/wiki/Player-Shop-Setup)
 
-## Layout
+| Command or action | Permission | Default |
+| --- | --- | --- |
+| `/shopkeeper help` | `shopkeeper.help` | Everyone |
+| Trade with shops | `shopkeeper.trade` | Everyone |
+| Use player shop types | `shopkeeper.player` | Everyone |
+| Create via command | `shopkeeper.create` | OP |
+| `/shopkeeper reload` | `shopkeeper.reload` | OP |
 
-- `Shopkeepers/` - pinned Git submodule for the unmodified upstream source
-- `patches/` - local patch series applied at build time
-- `scripts/build.sh` - patched build (temporary checkout + patches + Gradle)
-- `dist/` - built plugin jars (ignored by git)
+[Local build and regression](docs/building.md) · [Upstream repository](https://github.com/Shopkeepers/Shopkeepers)
