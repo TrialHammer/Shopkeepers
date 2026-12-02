@@ -1,0 +1,22 @@
+diff --git a/modules/dist/build.gradle b/modules/dist/build.gradle
+--- a/modules/dist/build.gradle
++++ b/modules/dist/build.gradle
+@@ -25,6 +25,18 @@
+ 	':shopkeepers-v26_3_R1_paper'
+ ]
+ 
++// Paper and Folia do not need the Spigot-only CraftBukkit adapters.
++// Keep the default distribution unchanged unless requested by the build.
++if (providers.gradleProperty('paperOnly').map { it.toBoolean() }.orElse(false).get()) {
++	nmsModules = nmsModules.findAll { it.endsWith('_paper') }
++	def adapter = providers.gradleProperty('paperAdapter').orNull
++	if (adapter != null) {
++		nmsModules = nmsModules.findAll { it == ":shopkeepers-v${adapter}_paper" }
++		if (nmsModules.isEmpty()) throw new GradleException("Unknown Paper adapter: " + adapter)
++	}
++}
++
++
+ configurations {
+ 	shaded
+ }

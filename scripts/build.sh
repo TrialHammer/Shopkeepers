@@ -16,6 +16,13 @@ root_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 source "${root_dir}/scripts/prepare-source.sh"
 build_task=${BUILD_TASK:-:shopkeepers-dist:assemble}
 output=${1:-"${root_dir}/dist/Shopkeepers-folia.jar"}
+build_flags=()
+if [[ "${PAPER_ONLY:-0}" == 1 ]]; then
+  build_flags+=(-PpaperOnly=true)
+  if [[ -n "${PAPER_ADAPTER:-}" ]]; then
+    build_flags+=("-PpaperAdapter=${PAPER_ADAPTER}")
+  fi
+fi
 
 build_dir=$(mktemp -d "${TMPDIR:-/tmp}/shopkeepers-build.XXXXXXXX")
 source_dir="${build_dir}/source"
@@ -25,7 +32,7 @@ trap cleanup EXIT
 prepare_patched_source "${root_dir}" "${source_dir}"
 
 chmod +x "${source_dir}/gradlew" 2>/dev/null || true
-( cd "${source_dir}" && ./gradlew clean "${build_task}" ${GRADLE_ARGS:-} )
+( cd "${source_dir}" && ./gradlew clean "${build_task}" "${build_flags[@]}" ${GRADLE_ARGS:-} )
 
 # Locate the packaged plugin jar and confirm it is a real Shopkeepers plugin
 # (contains plugin.yml) before copying. Guards against source/javadoc classifiers
